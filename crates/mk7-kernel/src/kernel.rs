@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use crate::dsp::DspState;
+use crate::dsp::{DspHleMixer, DspState};
 use crate::fs::FsBackend;
 use crate::handles::{
     HandleTable, KObject, ResetType, ServiceKind, HANDLE_CURRENT_PROCESS, HANDLE_CURRENT_THREAD,
@@ -43,6 +43,7 @@ pub struct PendingThread {
 pub struct Kernel {
     pub handles: HandleTable,
     pub dsp: DspState,
+    pub dsp_mixer: DspHleMixer,
     pub fs: FsBackend,
     pub hid: HidInputState,
     pub y2r: Y2rState,
@@ -109,6 +110,7 @@ impl Kernel {
         Self {
             handles,
             dsp: DspState::default(),
+            dsp_mixer: DspHleMixer::new(),
             fs: FsBackend::new_stub(std::path::PathBuf::from("save/mk7.sav"), 0x80000),
             hid: HidInputState::default(),
             y2r: Y2rState {
@@ -173,7 +175,7 @@ impl Kernel {
             DSP_RAM_BASE + 0x2_0000
         };
         std::ptr::write_unaligned(
-            mem_base.add((dsp_bank + 2) as usize) as *mut u16,
+            mem_base.add(dsp_bank as usize) as *mut u16,
             self.dsp.semaphore_value,
         );
         for &ev in &self.dsp.interrupt_events {
@@ -181,6 +183,29 @@ impl Kernel {
                 *signaled = true;
             }
         }
+    }
+
+    /// Mix one 3DS DSP audio frame (`160` stereo PCM16 samples @ `32,728 Hz`) from the current
+    /// double-buffered DSP shared-memory bank into `out_stereo` (len >= 320).
+    ///
+    /// # Safety
+    /// Guest DSP shared memory and audio sample buffers must be mapped RW in `mem_base`.
+    pub unsafe fn tick_dsp_audio(
+        &mut self,
+        mem_base: *mut u8,
+        master_gain: f32,
+        out_stereo: &mut [i16],
+    ) -> usize {
+        if !self.dsp.component_loaded {
+            return 0;
+        }
+        let (read_bank, write_bank) = if (self.dsp.semaphore_value & 1) == 0 {
+            (DSP_RAM_BASE + 0x2_0000, DSP_RAM_BASE)
+        } else {
+            (DSP_RAM_BASE, DSP_RAM_BASE + 0x2_0000)
+        };
+        self.dsp_mixer
+            .tick_frame(mem_base, read_bank, write_bank, master_gain, out_stereo)
     }
 
     pub fn set_gpu_backend(&mut self, backend: Box<dyn GpuBackend>) {

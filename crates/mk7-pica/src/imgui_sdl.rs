@@ -16,8 +16,49 @@ use sdl2::video::{Window, WindowContext};
 
 use crate::settings::{
     clamp_frame_rate_preset, frame_rate_label, AppSettings, BindAction, GraphicsSettings, Keybinds,
-    FRAME_RATE_PRESETS,
+    ScreenLayout, FRAME_RATE_PRESETS,
 };
+
+/// Live telemetry shown in the optional Performance Stats overlay and F1 Tools/Audio/Controller tabs.
+#[derive(Debug, Clone)]
+pub struct PerfSnapshot {
+    pub host_fps: f32,
+    pub guest_fps: f32,
+    pub frame_ms_hist: [f32; 90],
+    pub hist_idx: usize,
+    pub draws: u64,
+    pub active_voices: usize,
+    pub audio_active: bool,
+    pub cached_textures: usize,
+    pub tex_dumped: usize,
+    pub tex_replaced: usize,
+    pub controller_name: Option<String>,
+}
+
+impl Default for PerfSnapshot {
+    fn default() -> Self {
+        Self {
+            host_fps: 60.0,
+            guest_fps: 60.0,
+            frame_ms_hist: [16.6; 90],
+            hist_idx: 0,
+            draws: 0,
+            active_voices: 0,
+            audio_active: false,
+            cached_textures: 0,
+            tex_dumped: 0,
+            tex_replaced: 0,
+            controller_name: None,
+        }
+    }
+}
+
+impl PerfSnapshot {
+    pub fn record_frame_ms(&mut self, ms: f32) {
+        self.frame_ms_hist[self.hist_idx] = ms.clamp(0.0, 100.0);
+        self.hist_idx = (self.hist_idx + 1) % self.frame_ms_hist.len();
+    }
+}
 
 /// Changes made by the user inside the F1 ImGui settings overlay on a given frame.
 #[derive(Debug, Default, Clone, Copy)]
@@ -26,6 +67,7 @@ pub struct UiChanges {
     pub scale_or_fullscreen_changed: bool,
     pub vsync_changed: bool,
     pub present_filter_changed: bool,
+    pub reload_textures: bool,
 }
 
 pub struct ImguiSdlOverlay {
@@ -159,20 +201,21 @@ impl ImguiSdlOverlay {
         self.open || self.waiting_rebind.is_some()
     }
 
-    /// Build and draw the ImGui overlay (settings window and/or FPS badge) on top of `canvas`.
+    /// Build and draw the ImGui overlay (settings window, FPS badge, and/or Perf Stats) on top of `canvas`.
     pub fn render(
         &mut self,
         canvas: &mut Canvas<Window>,
         settings: &mut AppSettings,
-        current_fps: f32,
+        perf: &PerfSnapshot,
         settings_path_str: &str,
     ) -> UiChanges {
         let mut changes = UiChanges::default();
-        if !self.open && !settings.graphics.show_fps {
+        if !self.open && !settings.graphics.show_fps && !settings.graphics.show_perf_stats {
             self.last_frame = Instant::now();
             return changes;
         }
 
+        let current_fps = perf.host_fps;
         let (out_w, out_h) = canvas.output_size().unwrap_or((800, 960));
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().max(1.0 / 240.0);
@@ -194,6 +237,40 @@ impl ImguiSdlOverlay {
                 .bg_alpha(0.68)
                 .build(|| {
                     ui.text(format!("{current_fps:4.1} FPS  |  F1: Settings"));
+                });
+        }
+
+        if settings.graphics.show_perf_stats {
+            let y_off = if settings.graphics.show_fps { 40.0 } else { 8.0 };
+            ui.window("##perf_stats")
+                .position([8.0, y_off], Condition::Always)
+                .no_decoration()
+                .always_auto_resize(true)
+                .movable(false)
+                .focus_on_appearing(false)
+                .bg_alpha(0.72)
+                .build(|| {
+                    ui.text(format!(
+                        "Host: {:5.1} FPS | Guest: {:4.1} Hz",
+                        perf.host_fps, perf.guest_fps
+                    ));
+                    ui.text(format!(
+                        "Draws: {} | Voices: {}",
+                        perf.draws, perf.active_voices
+                    ));
+                    if perf.tex_dumped > 0 || perf.tex_replaced > 0 {
+                        ui.text(format!(
+                            "Tex Dump: {} | Replaced: {}",
+                            perf.tex_dumped, perf.tex_replaced
+                        ));
+                    }
+                    ui.plot_lines("##ft", &perf.frame_ms_hist)
+                        .values_offset(perf.hist_idx)
+                        .scale_min(0.0)
+                        .scale_max(33.3)
+                        .graph_size([210.0, 44.0])
+                        .overlay_text("frame ms")
+                        .build();
                 });
         }
 
@@ -313,7 +390,24 @@ impl ImguiSdlOverlay {
                                     "Note: VSync may cap FPS to your monitor refresh rate.",
                                 );
                             }
+                            let layout_labels: Vec<&'static str> = ScreenLayout::ALL
+                                .iter()
+                                .copied()
+                                .map(ScreenLayout::label)
+                                .collect();
+                            let mut layout_idx = ScreenLayout::ALL
+                                .iter()
+                                .position(|&l| l == g.screen_layout)
+                                .unwrap_or(0);
+                            if ui.combo("Screen Layout", &mut layout_idx, &layout_labels, |s| (*s).into()) {
+                                g.screen_layout = ScreenLayout::ALL[layout_idx];
+                                changes.settings_dirty = true;
+                            }
+
                             if ui.checkbox("Show FPS Overlay", &mut g.show_fps) {
+                                changes.settings_dirty = true;
+                            }
+                            if ui.checkbox("Show Perf Stats Overlay", &mut g.show_perf_stats) {
                                 changes.settings_dirty = true;
                             }
 
@@ -327,6 +421,67 @@ impl ImguiSdlOverlay {
                                 changes.present_filter_changed = true;
                                 changes.settings_dirty = true;
                             }
+                        }
+
+                        if let Some(_t) = ui.tab_item("Audio") {
+                            let a = &mut settings.audio;
+                            ui.text(format!(
+                                "Output: {}",
+                                if perf.audio_active {
+                                    "Active (32,728 Hz Stereo PCM16)"
+                                } else {
+                                    "Unavailable / Silent"
+                                }
+                            ));
+                            ui.text_disabled(format!("Active DSP voices: {} / 24", perf.active_voices));
+                            ui.separator();
+                            if ui.checkbox("Enable Audio", &mut a.enabled) {
+                                changes.settings_dirty = true;
+                            }
+                            let mut vol_pct = (a.volume * 100.0).round();
+                            if ui.slider("Master Volume (%)", 0.0, 150.0, &mut vol_pct) {
+                                a.volume = vol_pct / 100.0;
+                                changes.settings_dirty = true;
+                            }
+                        }
+
+                        if let Some(_t) = ui.tab_item("Controller") {
+                            let c = &mut settings.controller;
+                            ui.text(format!(
+                                "Connected: {}",
+                                perf.controller_name.as_deref().unwrap_or("None detected")
+                            ));
+                            ui.separator();
+                            if ui.checkbox("Enable Game Controller", &mut c.enabled) {
+                                changes.settings_dirty = true;
+                            }
+                            let mut dz_pct = (c.deadzone * 100.0).round();
+                            if ui.slider("Stick Deadzone (%)", 0.0, 50.0, &mut dz_pct) {
+                                c.deadzone = dz_pct / 100.0;
+                                changes.settings_dirty = true;
+                            }
+                            if ui.checkbox("Nintendo Face Layout (East = A, South = B)", &mut c.nintendo_face_layout) {
+                                changes.settings_dirty = true;
+                            }
+                            ui.text_disabled("Triggers / Bumpers map to L & R; D-Pad & Left Stick steer.");
+                        }
+
+                        if let Some(_t) = ui.tab_item("Tools") {
+                            let g = &mut settings.graphics;
+                            ui.text("Custom Texture Pack");
+                            ui.text_disabled("Dir: ~/.local/share/mk7recomp/textures/{dump,load}/");
+                            if ui.checkbox("Dump Decoded Textures (PNG)", &mut g.dump_textures) {
+                                changes.settings_dirty = true;
+                            }
+                            if ui.checkbox("Replace Textures from Pack", &mut g.replace_textures) {
+                                changes.settings_dirty = true;
+                            }
+                            if ui.button("Reload Texture Pack") {
+                                changes.reload_textures = true;
+                            }
+                            ui.separator();
+                            ui.text(format!("Dumped: {}  |  Replaced: {}", perf.tex_dumped, perf.tex_replaced));
+                            ui.text(format!("Total Draws: {}", perf.draws));
                         }
                     }
 

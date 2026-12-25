@@ -1481,6 +1481,39 @@ impl VulkanGpuRenderer {
         Ok(())
     }
 
+    /// Zero-copy readback drain: invokes `f(tag, mapped_readback_bytes)` directly on the
+    /// `HOST_CACHED` Vulkan readback buffer without an intermediate `memcpy` into a `Vec<u8>`.
+    pub fn drain_completed_rb_zero_copy<F>(&mut self, mut f: F)
+    where
+        F: FnMut(ReadbackTag, &[u8]),
+    {
+        // Iterate oldest-to-newest so async frame readbacks never present out of order.
+        for k in 0..FRAME_SLOTS {
+            let si = (self.cur_slot + k) % FRAME_SLOTS;
+            if !self.slots[si].in_flight {
+                continue;
+            }
+            let fence = self.slots[si].fence;
+            let done = unsafe { self.device.get_fence_status(fence).unwrap_or(false) };
+            if !done {
+                continue;
+            }
+            self.slots[si].in_flight = false;
+            if let Some((tag, rb_len)) = self.slots[si].pending_rb.take() {
+                if rb_len > 0 && rb_len <= READBACK_BYTES {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(self.slots[si].readback_ptr, rb_len)
+                    };
+                    f(tag, slice);
+                }
+            }
+        }
+        while let Some((tag, buf)) = self.pop_completed_rb() {
+            f(tag, &buf);
+            self.recycle_rb_buf(buf);
+        }
+    }
+
     fn ensure_cur_slot_ready(&mut self) -> Result<()> {
         self.finish_slot(self.cur_slot, true)
     }
@@ -1869,8 +1902,7 @@ impl VulkanGpuRenderer {
             self.slots[slot_idx].in_flight = true;
             self.slots[slot_idx].pending_rb = rb_tag.map(|t| (t, rb_len));
             self.cur_slot = (slot_idx + 1) % FRAME_SLOTS;
-            // Non-blockingly harvest the alternate slot if the GPU already finished it.
-            let _ = self.finish_slot(self.cur_slot, false);
+            // Zero-copy harvest happens via `drain_completed_rb_zero_copy` right after flush.
         }
         self.vtx_count = 0;
         self.ubo_count = 0;

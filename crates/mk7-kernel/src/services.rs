@@ -508,14 +508,11 @@ pub fn dispatch_ipc(
                         std::slice::from_raw_parts(mem_base.add(ptr as usize), size)
                     };
                     if channel == 2 && size >= 1 && bytes[0] == 0 {
-                        // Standard 15-region DSP shared-memory offset table (u16 count=15 + 15 u16 offsets).
-                        const REGIONS: [u16; 15] = [
-                            0x0001, 0x0000, 0xFAF4, 0x156A, 0xE6AC, 0x156A, 0xF228, 0x0049,
-                            0xE4E0, 0x156A, 0x001E, 0x0000, 0x0000, 0x0000, 0xFAF4,
-                        ];
+                        // Clean, non-overlapping 15-region DSP shared-memory word-offset table
+                        // (u16 count=15 + 15 u16 DSP word offsets inside each 0x8000-byte bank).
                         ctx.dsp.pipe_data[2].clear();
                         ctx.dsp.pipe_data[2].extend_from_slice(&15u16.to_le_bytes());
-                        for r in REGIONS {
+                        for r in crate::dsp::DSP_REGION_WORD_OFFSETS {
                             ctx.dsp.pipe_data[2].extend_from_slice(&r.to_le_bytes());
                         }
                     } else {

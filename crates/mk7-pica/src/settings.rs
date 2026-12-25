@@ -206,6 +206,69 @@ pub fn clamp_frame_rate_preset(fps: u32) -> u32 {
     }
 }
 
+/// Dual-screen presentation layout presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ScreenLayout {
+    #[default]
+    Stacked,
+    SideBySide,
+    TopWithPip,
+    TopOnly,
+}
+
+impl ScreenLayout {
+    pub const ALL: [ScreenLayout; 4] = [
+        ScreenLayout::Stacked,
+        ScreenLayout::SideBySide,
+        ScreenLayout::TopWithPip,
+        ScreenLayout::TopOnly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ScreenLayout::Stacked => "Stacked (Classic)",
+            ScreenLayout::SideBySide => "Side-by-Side (16:9)",
+            ScreenLayout::TopWithPip => "Top + Bottom PiP",
+            ScreenLayout::TopOnly => "Top Screen Only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSettings {
+    pub enabled: bool,
+    pub volume: f32,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            volume: 0.8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControllerSettings {
+    pub enabled: bool,
+    pub deadzone: f32,
+    /// When `true`, East button (`B` on Xbox) maps to 3DS `A` (physical Nintendo layout).
+    pub nintendo_face_layout: bool,
+}
+
+impl Default for ControllerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            deadzone: 0.15,
+            nintendo_face_layout: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GraphicsSettings {
@@ -223,12 +286,20 @@ pub struct GraphicsSettings {
     pub skip_right_eye_pass: bool,
     /// Show compact FPS counter in the top-left corner.
     pub show_fps: bool,
+    /// Show detailed performance stats card (guest/host FPS, frame time sparkline, draw calls, cache stats).
+    pub show_perf_stats: bool,
+    /// Dual-screen presentation layout preset.
+    pub screen_layout: ScreenLayout,
     /// Host presentation target frame rate (`60` native, or `100`/`144`/`240`/`360`).
     pub frame_rate: u32,
     /// GPU temporal frame interpolation between consecutive 60 Hz guest frames when `frame_rate > 60`.
     pub interpolation: bool,
     /// Legacy 60 FPS cap flag kept for JSON backward compatibility.
     pub limit_60fps: bool,
+    /// Dump decoded textures as PNGs to `~/.local/share/mk7recomp/textures/dump/` (Phase C).
+    pub dump_textures: bool,
+    /// Replace decoded textures with matching PNGs from `~/.local/share/mk7recomp/textures/load/` (Phase C).
+    pub replace_textures: bool,
 }
 
 impl Default for GraphicsSettings {
@@ -242,9 +313,13 @@ impl Default for GraphicsSettings {
             tex3d_linear_filter: true,
             skip_right_eye_pass: true,
             show_fps: false,
+            show_perf_stats: false,
+            screen_layout: ScreenLayout::Stacked,
             frame_rate: 60,
             interpolation: true,
             limit_60fps: true,
+            dump_textures: false,
+            replace_textures: false,
         }
     }
 }
@@ -254,6 +329,8 @@ impl Default for GraphicsSettings {
 pub struct AppSettings {
     pub keybinds: Keybinds,
     pub graphics: GraphicsSettings,
+    pub audio: AudioSettings,
+    pub controller: ControllerSettings,
 }
 
 impl AppSettings {
@@ -278,6 +355,16 @@ impl AppSettings {
         s.graphics.window_scale = s.graphics.window_scale.clamp(1, 3);
         s.graphics.render_scale = s.graphics.render_scale.clamp(1, 4);
         s.graphics.frame_rate = clamp_frame_rate_preset(s.graphics.frame_rate);
+        s.audio.volume = if s.audio.volume.is_finite() {
+            s.audio.volume.clamp(0.0, 1.5)
+        } else {
+            0.8
+        };
+        s.controller.deadzone = if s.controller.deadzone.is_finite() {
+            s.controller.deadzone.clamp(0.0, 0.5)
+        } else {
+            0.15
+        };
         s
     }
 

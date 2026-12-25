@@ -14,8 +14,9 @@ use sdl2::sys;
 use sdl2::video::{FullscreenType, Window, WindowContext};
 use sdl2::EventPump;
 
-use crate::imgui_sdl::ImguiSdlOverlay;
-use crate::settings::{clamp_frame_rate_preset, AppSettings, BindAction};
+use crate::audio::SdlAudioOut;
+use crate::imgui_sdl::{ImguiSdlOverlay, PerfSnapshot};
+use crate::settings::{clamp_frame_rate_preset, AppSettings, BindAction, ScreenLayout};
 use crate::vulkan::{
     BOTTOM_SCREEN_HEIGHT, BOTTOM_SCREEN_WIDTH, TOP_SCREEN_HEIGHT, TOP_SCREEN_WIDTH,
 };
@@ -228,9 +229,86 @@ pub struct WindowInput {
     pub touch_latch: bool,
 }
 
+/// Compute destination rects for the top (`400x240`) and optional bottom (`320x240`) screens
+/// inside an output window of size `out_w x out_h`.
+pub fn compute_screen_layout(layout: ScreenLayout, out_w: u32, out_h: u32) -> (Rect, Option<Rect>) {
+    let ow = out_w.max(1) as f32;
+    let oh = out_h.max(1) as f32;
+    match layout {
+        ScreenLayout::Stacked => {
+            let s = (ow / DUAL_SCREEN_WIDTH as f32)
+                .min(oh / DUAL_SCREEN_HEIGHT as f32)
+                .max(0.25);
+            let tw = (TOP_SCREEN_WIDTH as f32 * s).round().max(1.0) as u32;
+            let th = (TOP_SCREEN_HEIGHT as f32 * s).round().max(1.0) as u32;
+            let bw = (BOTTOM_SCREEN_WIDTH as f32 * s).round().max(1.0) as u32;
+            let bh = (BOTTOM_SCREEN_HEIGHT as f32 * s).round().max(1.0) as u32;
+            let ox = ((out_w as i32) - (tw as i32)) / 2;
+            let oy = ((out_h as i32) - ((th + bh) as i32)) / 2;
+            let bx = ox + ((tw as i32) - (bw as i32)) / 2;
+            let by = oy + (th as i32);
+            (Rect::new(ox, oy, tw, th), Some(Rect::new(bx, by, bw, bh)))
+        }
+        ScreenLayout::SideBySide => {
+            let total_w = (TOP_SCREEN_WIDTH + BOTTOM_SCREEN_WIDTH) as f32;
+            let s = (ow / total_w)
+                .min(oh / TOP_SCREEN_HEIGHT as f32)
+                .max(0.25);
+            let tw = (TOP_SCREEN_WIDTH as f32 * s).round().max(1.0) as u32;
+            let th = (TOP_SCREEN_HEIGHT as f32 * s).round().max(1.0) as u32;
+            let bw = (BOTTOM_SCREEN_WIDTH as f32 * s).round().max(1.0) as u32;
+            let bh = (BOTTOM_SCREEN_HEIGHT as f32 * s).round().max(1.0) as u32;
+            let ox = ((out_w as i32) - ((tw + bw) as i32)) / 2;
+            let oy = ((out_h as i32) - (th as i32)) / 2;
+            (Rect::new(ox, oy, tw, th), Some(Rect::new(ox + tw as i32, oy, bw, bh)))
+        }
+        ScreenLayout::TopWithPip => {
+            let s = (ow / TOP_SCREEN_WIDTH as f32)
+                .min(oh / TOP_SCREEN_HEIGHT as f32)
+                .max(0.25);
+            let tw = (TOP_SCREEN_WIDTH as f32 * s).round().max(1.0) as u32;
+            let th = (TOP_SCREEN_HEIGHT as f32 * s).round().max(1.0) as u32;
+            let ox = ((out_w as i32) - (tw as i32)) / 2;
+            let oy = ((out_h as i32) - (th as i32)) / 2;
+            let pip_w = ((tw as f32) * 0.28).round().max(80.0) as u32;
+            let pip_h = (pip_w * BOTTOM_SCREEN_HEIGHT) / BOTTOM_SCREEN_WIDTH;
+            let pad = 8i32;
+            let bx = (ox + tw as i32 - pip_w as i32 - pad).max(0);
+            let by = (oy + th as i32 - pip_h as i32 - pad).max(0);
+            (Rect::new(ox, oy, tw, th), Some(Rect::new(bx, by, pip_w, pip_h)))
+        }
+        ScreenLayout::TopOnly => {
+            let s = (ow / TOP_SCREEN_WIDTH as f32)
+                .min(oh / TOP_SCREEN_HEIGHT as f32)
+                .max(0.25);
+            let tw = (TOP_SCREEN_WIDTH as f32 * s).round().max(1.0) as u32;
+            let th = (TOP_SCREEN_HEIGHT as f32 * s).round().max(1.0) as u32;
+            let ox = ((out_w as i32) - (tw as i32)) / 2;
+            let oy = ((out_h as i32) - (th as i32)) / 2;
+            (Rect::new(ox, oy, tw, th), None)
+        }
+    }
+}
+
+/// Map raw SDL2 analog stick coordinates (`-32768..=32767`, Y-down) into 3DS Circle Pad (`-156..=156`, Y-up)
+/// with a smooth radial deadzone.
+pub fn apply_radial_deadzone(raw_x: i16, raw_y: i16, deadzone: f32) -> (i16, i16) {
+    let x = raw_x as f32 / 32767.0;
+    let y = -(raw_y as f32) / 32767.0;
+    let mag = (x * x + y * y).sqrt();
+    let dz = deadzone.clamp(0.0, 0.9);
+    if mag <= dz {
+        return (0, 0);
+    }
+    let scaled = ((mag - dz) / (1.0 - dz)).min(1.0);
+    let nx = (x / mag) * scaled * 156.0;
+    let ny = (y / mag) * scaled * 156.0;
+    (nx.round().clamp(-156.0, 156.0) as i16, ny.round().clamp(-156.0, 156.0) as i16)
+}
+
 /// Window host displaying the shader preload progress bar before game launch,
 /// presenting the live dual-screen 3DS output (default 2x integer scale: `800x960`),
-/// and hosting the F1 Dear ImGui settings overlay.
+/// hosting SDL2 audio output & GameController hot-plugging, and rendering the F1 Dear ImGui overlay.
 pub struct DualScreenWindow {
     canvas: Canvas<Window>,
     #[allow(dead_code)]
@@ -238,12 +316,16 @@ pub struct DualScreenWindow {
     top_screen: InterpScreen,
     bot_screen: InterpScreen,
     events: EventPump,
+    gc_sub: Option<sdl2::GameControllerSubsystem>,
+    controllers: Vec<sdl2::controller::GameController>,
+    pub audio: SdlAudioOut,
     scale: u32,
     overlay: ImguiSdlOverlay,
     pub settings: AppSettings,
     settings_path: PathBuf,
     settings_path_str: String,
-    current_fps: f32,
+    pub perf: PerfSnapshot,
+    pub reload_textures_req: bool,
 }
 
 impl DualScreenWindow {
@@ -281,47 +363,54 @@ impl DualScreenWindow {
         }
         let creator = canvas.texture_creator();
         let events = sdl.event_pump().map_err(PicaError::Vulkan)?;
+        let gc_sub = sdl.game_controller().ok();
+        let mut controllers = Vec::new();
+        if let Some(ref gc) = gc_sub {
+            if let Ok(n) = gc.num_joysticks() {
+                for i in 0..n {
+                    if gc.is_game_controller(i) {
+                        if let Ok(c) = gc.open(i) {
+                            controllers.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        let audio = SdlAudioOut::open(&sdl);
         let overlay = ImguiSdlOverlay::new(&creator);
         let settings_path_str = settings_path.display().to_string();
+        let mut perf = PerfSnapshot::default();
+        perf.audio_active = audio.is_active();
+        perf.controller_name = controllers.first().map(|c| c.name());
         Ok(Self {
             canvas,
             creator,
             top_screen: InterpScreen::new(),
             bot_screen: InterpScreen::new(),
             events,
+            gc_sub,
+            controllers,
+            audio,
             scale,
             overlay,
             settings,
             settings_path,
             settings_path_str,
-            current_fps: 60.0,
+            perf,
+            reload_textures_req: false,
         })
     }
 
     pub fn set_current_fps(&mut self, fps: f32) {
-        self.current_fps = fps;
+        self.perf.host_fps = fps;
     }
 
-    fn screen_layout(&self) -> (Rect, Rect, i32, i32, f32) {
+    fn screen_layout(&self) -> (Rect, Option<Rect>) {
         let (out_w, out_h) = self.canvas.output_size().unwrap_or((
             DUAL_SCREEN_WIDTH * self.scale,
             DUAL_SCREEN_HEIGHT * self.scale,
         ));
-        let scale_f = (out_w as f32 / DUAL_SCREEN_WIDTH as f32)
-            .min(out_h as f32 / DUAL_SCREEN_HEIGHT as f32)
-            .max(0.5);
-        let top_w = (TOP_SCREEN_WIDTH as f32 * scale_f).round() as u32;
-        let top_h = (TOP_SCREEN_HEIGHT as f32 * scale_f).round() as u32;
-        let bot_w = (BOTTOM_SCREEN_WIDTH as f32 * scale_f).round() as u32;
-        let bot_h = (BOTTOM_SCREEN_HEIGHT as f32 * scale_f).round() as u32;
-        let total_h = top_h + bot_h;
-        let ox = ((out_w as i32) - (top_w as i32)) / 2;
-        let oy = ((out_h as i32) - (total_h as i32)) / 2;
-        let bot_x = ox + ((top_w as i32) - (bot_w as i32)) / 2;
-        let bot_y = oy + (top_h as i32);
-        let top_rect = Rect::new(ox, oy, top_w, top_h);
-        let bot_rect = Rect::new(bot_x, bot_y, bot_w, bot_h);
-        (top_rect, bot_rect, bot_x, bot_y, scale_f)
+        compute_screen_layout(self.settings.graphics.screen_layout, out_w, out_h)
     }
 
     fn present_scale_mode(&self) -> sys::SDL_ScaleMode {
@@ -416,27 +505,34 @@ impl DualScreenWindow {
         let now = Instant::now();
         let mode = self.present_scale_mode();
         let renderer = self.canvas.raw();
-        let (top_rect, bot_rect, _, _, _) = self.screen_layout();
+        let (top_rect, bot_rect) = self.screen_layout();
         self.top_screen
             .update_if_dirty(renderer, top_rgba, top_w, top_h, top_seq, mode, now);
-        self.bot_screen
-            .update_if_dirty(renderer, bot_rgba, bot_w, bot_h, bot_seq, mode, now);
+        if bot_rect.is_some() {
+            self.bot_screen
+                .update_if_dirty(renderer, bot_rgba, bot_w, bot_h, bot_seq, mode, now);
+        }
         let target_fps = clamp_frame_rate_preset(self.settings.graphics.frame_rate);
         let interpolate = target_fps > 60 && self.settings.graphics.interpolation;
 
         self.canvas.set_draw_color(Color::RGB(0, 0, 0));
         self.canvas.clear();
         self.top_screen.draw(renderer, top_rect, interpolate, now);
-        self.bot_screen.draw(renderer, bot_rect, interpolate, now);
+        if let Some(br) = bot_rect {
+            self.bot_screen.draw(renderer, br, interpolate, now);
+        }
 
         let changes = self.overlay.render(
             &mut self.canvas,
             &mut self.settings,
-            self.current_fps,
+            &self.perf,
             &self.settings_path_str,
         );
         self.canvas.present();
 
+        if changes.reload_textures {
+            self.reload_textures_req = true;
+        }
         if changes.scale_or_fullscreen_changed {
             self.apply_window_mode();
         }
@@ -471,12 +567,31 @@ impl DualScreenWindow {
         let mut touch_latch = false;
         let mut latch_tx = 0u16;
         let mut latch_ty = 0u16;
-        let (_, bot_rect, bottom_x, bottom_y, scale_f) = self.screen_layout();
+        let (_, bot_rect) = self.screen_layout();
 
         let pending_events: Vec<sdl2::event::Event> = self.events.poll_iter().collect();
         let mut settings_dirty = false;
 
         for ev in &pending_events {
+            match *ev {
+                sdl2::event::Event::ControllerDeviceAdded { which, .. } => {
+                    if let Some(ref gc) = self.gc_sub {
+                        if gc.is_game_controller(which) {
+                            if let Ok(c) = gc.open(which) {
+                                self.controllers.push(c);
+                                self.perf.controller_name = self.controllers.first().map(|c| c.name());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                sdl2::event::Event::ControllerDeviceRemoved { which, .. } => {
+                    self.controllers.retain(|c| c.instance_id() != which);
+                    self.perf.controller_name = self.controllers.first().map(|c| c.name());
+                    continue;
+                }
+                _ => {}
+            }
             if let sdl2::event::Event::Quit { .. } = ev {
                 running = false;
                 continue;
@@ -536,10 +651,12 @@ impl DualScreenWindow {
                     y,
                     ..
                 } => {
-                    if bot_rect.contains_point((x, y)) {
-                        touch_latch = true;
-                        latch_tx = (((x - bottom_x) as f32 / scale_f) as i32).clamp(0, 319) as u16;
-                        latch_ty = (((y - bottom_y) as f32 / scale_f) as i32).clamp(0, 239) as u16;
+                    if let Some(br) = bot_rect {
+                        if br.contains_point((x, y)) {
+                            touch_latch = true;
+                            latch_tx = (((x - br.x()) as f32 * BOTTOM_SCREEN_WIDTH as f32 / br.width().max(1) as f32) as i32).clamp(0, 319) as u16;
+                            latch_ty = (((y - br.y()) as f32 * BOTTOM_SCREEN_HEIGHT as f32 / br.height().max(1) as f32) as i32).clamp(0, 239) as u16;
+                        }
                     }
                 }
                 _ => {}
@@ -577,20 +694,74 @@ impl DualScreenWindow {
             }
         }
 
+        // Merge GameController input (hot-plugged, radial deadzone, optional Nintendo face layout).
+        if self.settings.controller.enabled {
+            use sdl2::controller::{Axis, Button};
+            let nintendo = self.settings.controller.nintendo_face_layout;
+            let dz = self.settings.controller.deadzone;
+            for c in &self.controllers {
+                let btn = |b: Button| c.button(b);
+                if btn(Button::A) {
+                    held |= if nintendo { BindAction::B } else { BindAction::A }.button_bit();
+                }
+                if btn(Button::B) {
+                    held |= if nintendo { BindAction::A } else { BindAction::B }.button_bit();
+                }
+                if btn(Button::X) {
+                    held |= if nintendo { BindAction::Y } else { BindAction::X }.button_bit();
+                }
+                if btn(Button::Y) {
+                    held |= if nintendo { BindAction::X } else { BindAction::Y }.button_bit();
+                }
+                if btn(Button::LeftShoulder) || c.axis(Axis::TriggerLeft) > 12_000 {
+                    held |= BindAction::L.button_bit();
+                }
+                if btn(Button::RightShoulder) || c.axis(Axis::TriggerRight) > 12_000 {
+                    held |= BindAction::R.button_bit();
+                }
+                if btn(Button::Start) {
+                    held |= BindAction::Start.button_bit();
+                }
+                if btn(Button::Back) {
+                    held |= BindAction::Select.button_bit();
+                }
+                if btn(Button::DPadUp) {
+                    held |= BindAction::DpadUp.button_bit();
+                }
+                if btn(Button::DPadDown) {
+                    held |= BindAction::DpadDown.button_bit();
+                }
+                if btn(Button::DPadLeft) {
+                    held |= BindAction::DpadLeft.button_bit();
+                }
+                if btn(Button::DPadRight) {
+                    held |= BindAction::DpadRight.button_bit();
+                }
+                let (cx, cy) = apply_radial_deadzone(c.axis(Axis::LeftX), c.axis(Axis::LeftY), dz);
+                if cx != 0 || cy != 0 {
+                    circle_x = cx;
+                    circle_y = cy;
+                }
+            }
+        }
+
         let mouse = self.events.mouse_state();
         let mx = mouse.x();
         let my = mouse.y();
-        let in_bottom = bot_rect.contains_point((mx, my));
-        let touch_down = mouse.left() && in_bottom;
-        let (touch_x, touch_y) = if touch_down {
-            (
-                (((mx - bottom_x) as f32 / scale_f) as i32).clamp(0, 319) as u16,
-                (((my - bottom_y) as f32 / scale_f) as i32).clamp(0, 239) as u16,
-            )
-        } else if touch_latch {
-            (latch_tx, latch_ty)
+        let (touch_down, touch_x, touch_y) = if let Some(br) = bot_rect {
+            if mouse.left() && br.contains_point((mx, my)) {
+                (
+                    true,
+                    (((mx - br.x()) as f32 * BOTTOM_SCREEN_WIDTH as f32 / br.width().max(1) as f32) as i32).clamp(0, 319) as u16,
+                    (((my - br.y()) as f32 * BOTTOM_SCREEN_HEIGHT as f32 / br.height().max(1) as f32) as i32).clamp(0, 239) as u16,
+                )
+            } else if touch_latch {
+                (false, latch_tx, latch_ty)
+            } else {
+                (false, 0, 0)
+            }
         } else {
-            (0, 0)
+            (false, 0, 0)
         };
 
         WindowInput {
@@ -625,5 +796,30 @@ mod tests {
         assert_eq!(interpolation_alpha(0.5 / 60.0, 1.0 / 60.0), 128);
         assert_eq!(interpolation_alpha(1.0 / 60.0, 1.0 / 60.0), 255);
         assert_eq!(interpolation_alpha(2.0 / 60.0, 1.0 / 60.0), 255);
+    }
+
+    #[test]
+    fn screen_layouts_fit_within_window() {
+        for layout in ScreenLayout::ALL {
+            let (top, bot) = compute_screen_layout(layout, 1280, 720);
+            assert!(top.x() >= 0 && top.y() >= 0);
+            assert!(top.right() <= 1280 && top.bottom() <= 720);
+            if layout == ScreenLayout::TopOnly {
+                assert!(bot.is_none());
+            } else {
+                let b = bot.expect("bottom screen should be visible");
+                assert!(b.x() >= 0 && b.y() >= 0);
+                assert!(b.right() <= 1280 && b.bottom() <= 720);
+            }
+        }
+    }
+
+    #[test]
+    fn radial_deadzone_zeroes_small_deflection_and_scales_full() {
+        assert_eq!(apply_radial_deadzone(1000, -1000, 0.15), (0, 0));
+        let (x, y) = apply_radial_deadzone(32767, 0, 0.15);
+        assert_eq!((x, y), (156, 0));
+        let (ux, uy) = apply_radial_deadzone(0, -32767, 0.15);
+        assert_eq!((ux, uy), (0, 156));
     }
 }

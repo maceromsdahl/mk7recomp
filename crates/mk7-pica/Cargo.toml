@@ -14,4 +14,5 @@ sdl2 = "0.37"
 imgui = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+png = "0.17"
 

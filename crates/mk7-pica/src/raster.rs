@@ -230,6 +230,9 @@ pub struct PicaRasterizer {
     pub skip_right_eye_enabled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub tex3d_linear_enabled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub render_scale_setting: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    /// Optional custom PNG texture dumper / hot-reloadable replacement pack.
+    pub tex_pack: Option<std::sync::Arc<std::sync::Mutex<crate::texpack::TexturePack>>>,
+    pub tex_pack_reload: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Latest un-rotated `RGBA8` screen snapshots ready for SDL2 upload.
     pub top_rgba: Vec<u8>,
     pub bottom_rgba: Vec<u8>,
@@ -290,6 +293,8 @@ impl PicaRasterizer {
             skip_right_eye_enabled: None,
             tex3d_linear_enabled: None,
             render_scale_setting: None,
+            tex_pack: None,
+            tex_pack_reload: None,
             top_rgba: vec![0; 400 * 240 * 4],
             bottom_rgba: vec![0; 320 * 240 * 4],
             top_size: (400, 240),
@@ -628,6 +633,17 @@ impl PicaRasterizer {
             if let Some(scale_atom) = self.render_scale_setting.as_ref() {
                 gpu.sync_render_scale(scale_atom.load(std::sync::atomic::Ordering::Relaxed));
             }
+            if let Some(rel) = self.tex_pack_reload.as_ref() {
+                if rel.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    if let Some(tp) = self.tex_pack.as_ref() {
+                        if let Ok(mut pack) = tp.lock() {
+                            pack.reload();
+                        }
+                    }
+                    self.tex_cache.clear();
+                    self.tex_gen = self.tex_gen.wrapping_add(1);
+                }
+            }
             if let Some((tk, row_off)) = gpu.resolve_display_source(src_va, in_w, in_h, in_bpp) {
                 let s = gpu.render_scale();
                 let su = s as usize;
@@ -655,8 +671,14 @@ impl PicaRasterizer {
                     None
                 };
                 if gpu.flush_target_async(tk, rb_tag).is_ok() {
-                    // Drain any completed async readbacks (usually from N - 2, zero GPU stall!).
-                    while let Some((tag, rb)) = gpu.pop_completed_rb() {
+                    // Zero-copy drain directly from the HOST_CACHED Vulkan readback buffer (eliminates extra 11 MiB/frame memcpy at 4x).
+                    let top_rgba = &mut self.top_rgba;
+                    let bot_rgba = &mut self.bottom_rgba;
+                    let top_size = &mut self.top_size;
+                    let bot_size = &mut self.bottom_size;
+                    let top_dirty = &mut self.top_dirty;
+                    let bot_dirty = &mut self.bottom_dirty;
+                    gpu.drain_completed_rb_zero_copy(|tag, rb| {
                         let tw = tag.tw;
                         let th = tag.th;
                         if rb.len() >= tw * th * 4 {
@@ -664,15 +686,10 @@ impl PicaRasterizer {
                             let tw_out = (if tag.is_top { 400 } else { 320 }) * ts;
                             let th_out = 240 * ts;
                             let needed = tw_out * th_out * 4;
-                            let dst_buf = if tag.is_top {
-                                &mut self.top_rgba
-                            } else {
-                                &mut self.bottom_rgba
-                            };
+                            let dst_buf = if tag.is_top { &mut *top_rgba } else { &mut *bot_rgba };
                             if dst_buf.len() != needed {
                                 dst_buf.resize(needed, 0);
                             }
-                            // Cache-blocked 16x16 u32 90-degree rotation transpose (avoids L1 thrash at 3x/4x).
                             let src_u32 = std::slice::from_raw_parts(rb.as_ptr() as *const u32, tw * th);
                             let dst_u32 = std::slice::from_raw_parts_mut(dst_buf.as_mut_ptr() as *mut u32, tw_out * th_out);
                             const BLK: usize = 16;
@@ -695,15 +712,14 @@ impl PicaRasterizer {
                                 }
                             }
                             if tag.is_top {
-                                self.top_size = (tw_out as u32, th_out as u32);
-                                self.top_dirty = true;
+                                *top_size = (tw_out as u32, th_out as u32);
+                                *top_dirty = true;
                             } else {
-                                self.bottom_size = (tw_out as u32, th_out as u32);
-                                self.bottom_dirty = true;
+                                *bot_size = (tw_out as u32, th_out as u32);
+                                *bot_dirty = true;
                             }
                         }
-                        gpu.recycle_rb_buf(rb);
-                    }
+                    });
                     if is_top {
                         self.frames_transferred += 1;
                         let skip_en = self
@@ -1011,6 +1027,8 @@ impl PicaRasterizer {
             };
             let key = (paddr, tw as u16, th as u16, tfmt_raw);
             let tfmt = read_tex_fmt(tfmt_raw as u32);
+            let mut out_w = tw;
+            let mut out_h = th;
             let content_hash = if let Some(entry) = self.tex_cache.get(&key) {
                 if entry.0 == self.tex_gen {
                     entry.1
@@ -1027,7 +1045,17 @@ impl PicaRasterizer {
                     if entry.1 == h {
                         self.tex_cache.get_mut(&key).unwrap().0 = self.tex_gen;
                     } else {
-                        let rgba = decode_texture_rgba8(slice, tw, th, tfmt);
+                        let mut rgba = decode_texture_rgba8(slice, tw, th, tfmt);
+                        if let Some(tp) = self.tex_pack.as_ref() {
+                            if let Ok(mut pack) = tp.lock() {
+                                pack.maybe_dump(h, tw as u32, th as u32, &rgba);
+                                if let Some((rw, rh, repl)) = pack.maybe_replace(h, tw as u32, th as u32) {
+                                    out_w = rw as usize;
+                                    out_h = rh as usize;
+                                    rgba = repl.to_vec();
+                                }
+                            }
+                        }
                         self.tex_cache.insert(key, (self.tex_gen, h, rgba));
                     }
                     h
@@ -1042,7 +1070,17 @@ impl PicaRasterizer {
                 };
                 let slice = std::slice::from_raw_parts(mem_base.add(tva as usize), byte_sz);
                 let h = fast_tex_hash(slice);
-                let rgba = decode_texture_rgba8(slice, tw, th, tfmt);
+                let mut rgba = decode_texture_rgba8(slice, tw, th, tfmt);
+                if let Some(tp) = self.tex_pack.as_ref() {
+                    if let Ok(mut pack) = tp.lock() {
+                        pack.maybe_dump(h, tw as u32, th as u32, &rgba);
+                        if let Some((rw, rh, repl)) = pack.maybe_replace(h, tw as u32, th as u32) {
+                            out_w = rw as usize;
+                            out_h = rh as usize;
+                            rgba = repl.to_vec();
+                        }
+                    }
+                }
                 if self.tex_cache.len() > 1024 {
                     let cur_gen = self.tex_gen;
                     self.tex_cache.retain(|_, (g, _, _)| *g == cur_gen);
@@ -1050,11 +1088,24 @@ impl PicaRasterizer {
                 self.tex_cache.insert(key, (self.tex_gen, h, rgba));
                 h
             };
+            // Derive actual texture dimensions from cached RGBA buffer so HD replacement PNGs upload properly.
+            if let Some((_, _, cached_rgba)) = self.tex_cache.get(&key) {
+                if cached_rgba.len() != out_w * out_h * 4 && out_w == tw && out_h == th {
+                    if let Some(tp) = self.tex_pack.as_ref() {
+                        if let Ok(mut pack) = tp.lock() {
+                            if let Some((rw, rh, _)) = pack.maybe_replace(content_hash, tw as u32, th as u32) {
+                                out_w = rw as usize;
+                                out_h = rh as usize;
+                            }
+                        }
+                    }
+                }
+            }
             let tparam = r[param_reg];
             let tk = TexKey {
                 paddr,
-                w: tw as u16,
-                h: th as u16,
+                w: out_w as u16,
+                h: out_h as u16,
                 fmt: tfmt_raw,
                 wrap_s: ((tparam >> 12) & 3) as u8,
                 wrap_t: ((tparam >> 8) & 3) as u8,
