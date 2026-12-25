@@ -1,0 +1,17 @@
+[package]
+name = "mk7-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mk7recomp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+mk7-cia.workspace = true
+mk7-arm11.workspace = true
+mk7-codegen.workspace = true
+mk7-kernel.workspace = true
+mk7-pica.workspace = true

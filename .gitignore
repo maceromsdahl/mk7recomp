@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+
+# User-supplied ROMs, extracted data & caches (never commit copyrighted assets)
+*.cia
+*.3ds
+*.cci
+*.ncch
+*.cxi
+*.code
+*.bin
+*.romfs
+/extracted/
+/cache/
+/scratch/
+/save/
+*.sav

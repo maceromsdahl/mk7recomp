@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mk7-cia",
+    "crates/mk7-arm11",
+    "crates/mk7-codegen",
+    "crates/mk7-kernel",
+    "crates/mk7-pica",
+    "crates/mk7-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+sha2 = "0.10"
+hex = "0.4"
+mk7-cia = { path = "crates/mk7-cia" }
+mk7-arm11 = { path = "crates/mk7-arm11" }
+mk7-codegen = { path = "crates/mk7-codegen" }
+mk7-kernel = { path = "crates/mk7-kernel" }
+mk7-pica = { path = "crates/mk7-pica" }

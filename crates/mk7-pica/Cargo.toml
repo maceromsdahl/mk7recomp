@@ -1,0 +1,17 @@
+[package]
+name = "mk7-pica"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+ash = "0.38"
+rspirv = "0.12"
+spirv = "0.3"
+rayon = "1"
+sdl2 = "0.37"
+imgui = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
