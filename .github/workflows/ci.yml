@@ -10,6 +10,9 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    env:
+      # Required for sdl2-sys 0.37's bundled SDL2 CMakeLists.txt on CMake 4.x runners.
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     strategy:
       fail-fast: false
       matrix:
@@ -21,10 +24,10 @@ jobs:
             os: windows-latest
             clippy: false
           - name: macOS (Apple Silicon)
-            os: macos-14
+            os: macos-15
             clippy: false
           - name: macOS (Intel)
-            os: macos-13
+            os: macos-15-intel
             clippy: false
 
     steps:

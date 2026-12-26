@@ -69,10 +69,10 @@ cargo build --release --bin mk7recomp
 - **Common:** Rust toolchain (`stable`).
 - **Linux (`x86_64`):** `libsdl2-dev`, `libvulkan-dev`, and `pkg-config`.
   - Config/data/cache follow XDG (`~/.config/mk7recomp`, `~/.local/share/mk7recomp`, `~/.cache/mk7recomp`).
-- **Windows (`x86_64`):** `cmake` (for bundled static SDL2 — zero `SDL2.dll` required at runtime). Vulkan (`vulkan-1.dll`) is provided by your NVIDIA/AMD/Intel GPU driver.
+- **Windows (`x86_64`):** `cmake` (for bundled static SDL2 — zero `SDL2.dll` required at runtime; on CMake 4+, set `CMAKE_POLICY_VERSION_MINIMUM=3.5`). Vulkan (`vulkan-1.dll`) is provided by your NVIDIA/AMD/Intel GPU driver.
   - Config/data/cache use `%APPDATA%\mk7recomp` and `%LOCALAPPDATA%\mk7recomp\cache`.
   - Console subsystem is enabled so CLI flags (`--inspect`, `--analyze`, `--boot-probe`) and logs stay visible.
-- **macOS (`aarch64` Apple Silicon & `x86_64` Intel):** `cmake` (for bundled static SDL2 — zero `libSDL2.dylib` required). On first launch, if system Vulkan/MoltenVK isn't found, `mk7recomp` automatically downloads and SHA-256-verifies the official `KhronosGroup/MoltenVK` `v1.4.2` dylib into `~/Library/Application Support/mk7recomp/runtime/`.
+- **macOS (`aarch64` Apple Silicon & `x86_64` Intel):** `cmake` (for bundled static SDL2 — zero `libSDL2.dylib` required; on CMake 4+, set `CMAKE_POLICY_VERSION_MINIMUM=3.5`). On first launch, if system Vulkan/MoltenVK isn't found, `mk7recomp` automatically downloads and SHA-256-verifies the official `KhronosGroup/MoltenVK` `v1.4.2` dylib into `~/Library/Application Support/mk7recomp/runtime/`.
   - Config/data/cache use `~/Library/Application Support/mk7recomp` and `~/Library/Caches/mk7recomp`.
   - For hardened runtime / `.app` packaging on Apple Silicon, ad-hoc sign with the included JIT entitlement:
     ```bash
