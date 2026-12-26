@@ -145,10 +145,8 @@ impl HandleTable {
                     *owner_tid = caller_tid;
                     *lock_count = lock_count.saturating_add(1);
                 }
-                KObject::Semaphore { count, .. } => {
-                    if *count > 0 {
-                        *count -= 1;
-                    }
+                KObject::Semaphore { count, .. } if *count > 0 => {
+                    *count -= 1;
                 }
                 _ => {}
             }

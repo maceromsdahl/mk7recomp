@@ -1,4 +1,4 @@
-//! Self-contained Cranelift ARMv6K/VFPv2 -> x86-64 AOT compiler and pure-Rust ELF object loader.
+//! Self-contained Cranelift ARMv6K/VFPv2 -> native AOT compiler and pure-Rust ELF/COFF/Mach-O object loader.
 
 use std::collections::HashMap;
 use std::fs;
@@ -10,6 +10,7 @@ use thiserror::Error;
 pub mod cpu;
 pub mod lift;
 pub mod loader;
+pub mod os_mem;
 
 pub use cpu::{CpuState, DispatchFn, FallbackFn, GuestMemory, SvcFn};
 pub use lift::{compile_functions_to_objects, compile_single_object, CompiledBundle, CODEGEN_VERSION};

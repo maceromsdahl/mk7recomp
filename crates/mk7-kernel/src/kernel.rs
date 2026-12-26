@@ -23,6 +23,48 @@ pub const GSP_SHARED_MEM: u32 = 0x1FF9_0000;
 pub const HID_SHARED_MEM: u32 = 0x1FF9_2000;
 pub const MAIN_STACK_TOP: u32 = 0x1000_0000;
 
+/// Cross-platform page-aligned RW commit helper for guest memory inside `mk7-kernel`.
+unsafe fn commit_rw(mem_base: *mut u8, guest_addr: u32, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let raw_ps = libc::sysconf(libc::_SC_PAGESIZE);
+        let ps = if raw_ps > 0 { raw_ps as usize } else { 4096 };
+        let mask = ps - 1;
+        let start = (guest_addr as usize) & !mask;
+        let end = (guest_addr as usize + len + mask) & !mask;
+        libc::mprotect(
+            mem_base.add(start) as *mut libc::c_void,
+            end - start,
+            libc::PROT_READ | libc::PROT_WRITE,
+        ) == 0
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
+        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+        let mut info: SYSTEM_INFO = std::mem::zeroed();
+        GetSystemInfo(&mut info);
+        let ps = if info.dwPageSize > 0 {
+            info.dwPageSize as usize
+        } else {
+            4096
+        };
+        let mask = ps - 1;
+        let start = (guest_addr as usize) & !mask;
+        let end = (guest_addr as usize + len + mask) & !mask;
+        !VirtualAlloc(
+            mem_base.add(start) as *const std::ffi::c_void,
+            end - start,
+            MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+        .is_null()
+    }
+}
+
 /// Minimal register snapshot passed into SVC handlers so `mk7-kernel` stays decoupled from Cranelift.
 pub struct SvcArgs<'a> {
     pub r: &'a mut [u32; 16],
@@ -232,7 +274,7 @@ impl Kernel {
 
     /// 3DS ARM11 tick frequency (~268.111856 MHz).
     pub fn system_tick(&self) -> u64 {
-        let nanos = self.start_time.elapsed().as_nanos() as u128;
+        let nanos = self.start_time.elapsed().as_nanos();
         ((nanos * 268_111_856u128) / 1_000_000_000u128) as u64
     }
 
@@ -249,9 +291,7 @@ impl Kernel {
                 let addr0 = args.r[1];
                 let size = (args.r[3] + 0xFFF) & !0xFFF;
                 let is_linear = (args.r[0] & 0x0001_0000) != 0;
-                let out_addr = if op == 1 /* MEMOP_FREE */ {
-                    addr0
-                } else if addr0 != 0 {
+                let out_addr = if op == 1 /* MEMOP_FREE */ || addr0 != 0 {
                     addr0
                 } else if is_linear {
                     let a = self.linear_heap_end;
@@ -263,16 +303,10 @@ impl Kernel {
                     a
                 };
                 if op != 1 && size > 0 {
-                    let rc = unsafe {
-                        libc::mprotect(
-                            args.mem_base.add(out_addr as usize) as *mut libc::c_void,
-                            size as usize,
-                            libc::PROT_READ | libc::PROT_WRITE,
-                        )
-                    };
-                    if rc != 0 {
+                    let ok = unsafe { commit_rw(args.mem_base, out_addr, size as usize) };
+                    if !ok {
                         eprintln!(
-                            "mk7-kernel: ControlMemory mprotect failed @0x{out_addr:08x} size=0x{size:x}"
+                            "mk7-kernel: ControlMemory commit_rw failed @0x{out_addr:08x} size=0x{size:x}"
                         );
                     }
                 }
@@ -297,26 +331,14 @@ impl Kernel {
                 // Give each spawned thread a clean 64 KiB private stack when r3 aliases arg (nn::os).
                 let sp = if args.r[3] == arg || args.r[3] < 0x0100_0000 {
                     let s_base = MAIN_STACK_TOP - (tid + 1) * 0x20000;
-                    let _ = unsafe {
-                        libc::mprotect(
-                            args.mem_base.add(s_base as usize) as *mut libc::c_void,
-                            0x20000,
-                            libc::PROT_READ | libc::PROT_WRITE,
-                        )
-                    };
+                    let _ = unsafe { commit_rw(args.mem_base, s_base, 0x20000) };
                     s_base + 0x1F000
                 } else {
                     args.r[3]
                 };
                 let tls = TLS_BASE.wrapping_add(tid * 0x200);
                 // Ensure the thread's TLS page is mapped RW.
-                let _ = unsafe {
-                    libc::mprotect(
-                        args.mem_base.add((tls & !0xFFF) as usize) as *mut libc::c_void,
-                        0x1000,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                    )
-                };
+                let _ = unsafe { commit_rw(args.mem_base, tls & !0xFFF, 0x1000) };
                 let h = self.handles.insert(KObject::Thread {
                     tid,
                     entry,
@@ -439,11 +461,7 @@ impl Kernel {
                 };
                 if addr != 0 && size > 0 {
                     let _ = unsafe {
-                        libc::mprotect(
-                            args.mem_base.add(addr as usize) as *mut libc::c_void,
-                            ((size as usize) + 0xFFF) & !0xFFF,
-                            libc::PROT_READ | libc::PROT_WRITE,
-                        )
+                        commit_rw(args.mem_base, addr, ((size as usize) + 0xFFF) & !0xFFF)
                     };
                     if let Some(KObject::MemoryBlock { addr: src_addr, mapped_addr, .. }) = self.handles.get_mut(h) {
                         *mapped_addr = Some(addr);
@@ -606,7 +624,8 @@ impl Kernel {
                         apt_param_event: self.apt_param_event,
                         service_log: &mut self.service_log,
                     };
-                    let words = dispatch_ipc(&svc_kind, &mut cmd, args.mem_base, &mut sctx);
+                    let words =
+                        unsafe { dispatch_ipc(&svc_kind, &mut cmd, args.mem_base, &mut sctx) };
                     unsafe { cmd.write_to(args.mem_base, args.tls_ptr, words) };
                     args.r[0] = RESULT_OK;
                 } else {

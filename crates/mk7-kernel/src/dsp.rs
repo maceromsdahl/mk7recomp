@@ -52,14 +52,11 @@ impl AdpcmState {
 pub fn decode_adpcm_stream(data: &[u8], state: &mut AdpcmState, max_samples: usize) -> Vec<i16> {
     let mut out = Vec::with_capacity(max_samples.min((data.len() / 8) * 14));
     let mut tmp = [0i16; 14];
-    for chunk in data.chunks_exact(8) {
+    for chunk in data.as_chunks::<8>().0 {
         if out.len() >= max_samples {
             break;
         }
-        let frame: [u8; 8] = [
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ];
-        state.decode_frame(&frame, &mut tmp);
+        state.decode_frame(chunk, &mut tmp);
         let take = (max_samples - out.len()).min(14);
         out.extend_from_slice(&tmp[..take]);
     }

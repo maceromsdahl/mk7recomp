@@ -48,14 +48,12 @@ pub fn yaz0_decompress(src: &[u8]) -> Result<Vec<u8>> {
                 if dist + 1 > di {
                     return Err(CiaError::Yaz0("backref before start of output".into()));
                 }
-                let mut cp = di - (dist + 1);
-                for _ in 0..count {
+                for cp in (di - (dist + 1)..).take(count) {
                     if di >= out_sz {
                         break;
                     }
                     dst[di] = dst[cp];
                     di += 1;
-                    cp += 1;
                 }
             }
         }

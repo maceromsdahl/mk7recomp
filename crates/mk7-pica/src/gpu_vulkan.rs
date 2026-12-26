@@ -81,6 +81,7 @@ pub struct TexKey {
     pub wrap_t: u8,
 }
 
+#[derive(Default)]
 struct GpuTexture {
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -285,16 +286,14 @@ impl VulkanGpuRenderer {
     /// Initialize the hardware Vulkan 1.2 PICA200 renderer and pre-compile all common
     /// 6-stage TEV `VkGraphicsPipeline`s AOT into `cache_path`.
     pub fn new_aot(cache_path: &Path) -> Result<Self> {
-        let entry = unsafe { Entry::load() }.map_err(|e| PicaError::Vulkan(e.to_string()))?;
+        let entry = crate::runtime_deps::load_vulkan_entry()?;
         let app_name = CString::new("mk7recomp").unwrap();
         let eng_name = CString::new("mk7-pica-vk").unwrap();
         let app_info = vk::ApplicationInfo::default()
             .application_name(&app_name)
             .engine_name(&eng_name)
             .api_version(vk::API_VERSION_1_2);
-        let inst_info = vk::InstanceCreateInfo::default().application_info(&app_info);
-        let instance = unsafe { entry.create_instance(&inst_info, None) }
-            .map_err(|e| PicaError::Vulkan(format!("create_instance: {e}")))?;
+        let instance = crate::runtime_deps::create_vulkan_instance(&entry, &app_info)?;
 
         let phys_list = unsafe { instance.enumerate_physical_devices() }
             .map_err(|e| PicaError::Vulkan(format!("enum phys: {e}")))?;
@@ -332,7 +331,10 @@ impl VulkanGpuRenderer {
         let q_info = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(qf_idx)
             .queue_priorities(&prios)];
-        let dev_info = vk::DeviceCreateInfo::default().queue_create_infos(&q_info);
+        let dev_exts = crate::runtime_deps::required_device_extensions(&instance, phys);
+        let dev_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&q_info)
+            .enabled_extension_names(&dev_exts);
         let device = unsafe { instance.create_device(phys, &dev_info, None) }
             .map_err(|e| PicaError::Vulkan(format!("create_device: {e}")))?;
         let queue = unsafe { device.get_device_queue(qf_idx, 0) };
@@ -1973,7 +1975,7 @@ impl Drop for VulkanGpuRenderer {
             for (_, t) in textures {
                 self.destroy_tex(t);
             }
-            let wt = std::mem::replace(&mut self.white_tex, std::mem::zeroed());
+            let wt = std::mem::take(&mut self.white_tex);
             if wt.image != vk::Image::null() {
                 self.destroy_tex(wt);
             }

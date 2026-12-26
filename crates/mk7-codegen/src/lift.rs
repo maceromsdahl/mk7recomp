@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value};
-use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module};
@@ -72,7 +71,8 @@ fn compile_shard(
     flag_builder
         .set("is_pic", "false")
         .map_err(|e| CodegenError::Cranelift(e.to_string()))?;
-    let isa_builder = cranelift_codegen::isa::lookup_by_name("x86_64")
+    let triple = target_lexicon::Triple::host();
+    let isa_builder = cranelift_codegen::isa::lookup(triple.clone())
         .map_err(|e| CodegenError::Cranelift(e.to_string()))?;
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
@@ -86,13 +86,14 @@ fn compile_shard(
     .map_err(|e| CodegenError::Cranelift(e.to_string()))?;
     let mut module = ObjectModule::new(obj_builder);
 
+    let call_conv = cranelift_codegen::isa::CallConv::triple_default(&triple);
     let ptr_ty = module.target_config().pointer_type();
     let mut guest_sig = module.make_signature();
-    guest_sig.call_conv = CallConv::SystemV;
+    guest_sig.call_conv = call_conv;
     guest_sig.params.push(AbiParam::new(ptr_ty));
 
     let mut host_u32_sig = module.make_signature();
-    host_u32_sig.call_conv = CallConv::SystemV;
+    host_u32_sig.call_conv = call_conv;
     host_u32_sig.params.push(AbiParam::new(ptr_ty));
     host_u32_sig.params.push(AbiParam::new(types::I32));
 

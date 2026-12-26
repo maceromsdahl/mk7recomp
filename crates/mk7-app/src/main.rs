@@ -4,13 +4,7 @@ use std::process::ExitCode;
 use anyhow::{bail, Result};
 
 fn data_dir() -> std::path::PathBuf {
-    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
-        std::path::PathBuf::from(xdg).join("mk7recomp")
-    } else if let Ok(home) = env::var("HOME") {
-        std::path::PathBuf::from(home).join(".local/share/mk7recomp")
-    } else {
-        std::path::PathBuf::from("save")
-    }
+    mk7_pica::paths::data_dir()
 }
 
 struct SharedFramebuffers {
@@ -181,13 +175,7 @@ fn print_usage(bin: &str) {
 }
 
 fn cache_dir() -> std::path::PathBuf {
-    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
-        std::path::PathBuf::from(xdg).join("mk7recomp")
-    } else if let Ok(home) = env::var("HOME") {
-        std::path::PathBuf::from(home).join(".cache/mk7recomp")
-    } else {
-        std::path::PathBuf::from("cache")
-    }
+    mk7_pica::paths::cache_dir()
 }
 
 struct SharedHost {
@@ -546,7 +534,7 @@ fn run() -> Result<()> {
                 data_off,
                 exhdr.data.size as usize,
             );
-            let cache_path = cache_dir().join(format!("{}.mk7o", &sha[..16]));
+            let cache_path = cache_dir().join(mk7_pica::paths::object_cache_filename(&sha[..16]));
             let (module, from_cache) = mk7_codegen::compile_or_load_cached(
                 &cache_path,
                 &funcs,
@@ -780,7 +768,7 @@ fn run() -> Result<()> {
                 exhdr.data.size as usize,
             );
             let t_analyze = t0.elapsed();
-            let cache_path = cache_dir().join(format!("{}.mk7o", &sha[..16]));
+            let cache_path = cache_dir().join(mk7_pica::paths::object_cache_filename(&sha[..16]));
             let host_syms = std::collections::HashMap::new();
             let t1 = std::time::Instant::now();
             let (module, from_cache) =
@@ -965,7 +953,7 @@ fn run() -> Result<()> {
                 data_off,
                 exhdr.data.size as usize,
             );
-            let obj_cache_path = cache_dir().join(format!("{}.mk7o", &sha[..16]));
+            let obj_cache_path = cache_dir().join(mk7_pica::paths::object_cache_filename(&sha[..16]));
             let (module, from_cache) = mk7_codegen::compile_or_load_cached(
                 &obj_cache_path,
                 &funcs,

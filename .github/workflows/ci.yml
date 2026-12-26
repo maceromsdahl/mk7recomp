@@ -7,12 +7,31 @@ on:
     branches: [main]
 
 jobs:
-  linux:
-    runs-on: ubuntu-latest
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (x86_64)
+            os: ubuntu-latest
+            clippy: true
+          - name: Windows (x86_64)
+            os: windows-latest
+            clippy: false
+          - name: macOS (Apple Silicon)
+            os: macos-14
+            clippy: false
+          - name: macOS (Intel)
+            os: macos-13
+            clippy: false
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system dependencies
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libsdl2-dev libvulkan-dev pkg-config
@@ -20,7 +39,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: ${{ matrix.clippy && 'clippy' || '' }}
 
       - name: Cache Cargo registry & target
         uses: actions/cache@v4
@@ -29,7 +48,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ matrix.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run unit & integration tests
         run: cargo test --workspace
@@ -38,4 +57,5 @@ jobs:
         run: cargo build --release -p mk7-app
 
       - name: Run clippy
+        if: matrix.clippy
         run: cargo clippy --workspace --all-targets

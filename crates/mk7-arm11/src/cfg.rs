@@ -205,8 +205,8 @@ pub fn analyze_code(
             let w3 = read_u32(text_bytes, text_base, text_base + off as u32 + 12).unwrap_or(0);
             if w1 == 0xE08F_4004 && (w2 & 0xFFFF_F000) == 0xE59F_5000 && w3 == 0xE08F_5005 {
                 let pc0 = text_base + off as u32;
-                let off4 = (w & 0xFFF) as u32;
-                let off5 = (w2 & 0xFFF) as u32;
+                let off4 = w & 0xFFF;
+                let off5 = w2 & 0xFFF;
                 if let (Some(rel4), Some(rel5)) = (
                     read_u32(text_bytes, text_base, pc0 + 8 + off4),
                     read_u32(text_bytes, text_base, pc0 + 16 + off5),
@@ -675,11 +675,13 @@ pub fn analyze_single_function(code: &[u8], text_base: u32, text_size: u32, entr
                             blk_queue.push_back(pc + 4);
                         }
                     }
-                    Insn::Ldm { regs, .. } if (regs & (1 << 15)) != 0 => {
-                        if !d.cond.is_unconditional() && pc + 4 < text_end {
-                            succs.push(pc + 4);
-                            blk_queue.push_back(pc + 4);
-                        }
+                    Insn::Ldm { regs, .. }
+                        if (regs & (1 << 15)) != 0
+                            && !d.cond.is_unconditional()
+                            && pc + 4 < text_end =>
+                    {
+                        succs.push(pc + 4);
+                        blk_queue.push_back(pc + 4);
                     }
                     _ => {}
                 }

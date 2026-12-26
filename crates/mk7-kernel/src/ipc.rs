@@ -1,4 +1,4 @@
-/// Helpers for reading/writing 3DS IPC command buffers at `tls + 0x80`.
+//! Helpers for reading/writing 3DS IPC command buffers at `tls + 0x80`.
 
 pub const IPC_CMD_BUF_OFFSET: u32 = 0x80;
 pub const IPC_STATIC_BUF_OFFSET: u32 = 0x180;

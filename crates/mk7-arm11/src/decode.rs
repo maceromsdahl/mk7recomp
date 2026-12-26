@@ -35,7 +35,7 @@ pub fn decode_arm(addr: u32, word: u32) -> DecodedInsn {
 
 fn decode_unconditional(addr: u32, word: u32) -> Insn {
     // BLX (immediate): 1111 101 H imm24
-    if (word >> 25) == 0b1111_101 {
+    if (word >> 25) == 0b111_1101 {
         let h = (word >> 24) & 1;
         let off = (sign_extend_24(word & 0x00FF_FFFF) << 2) | ((h as i32) << 1);
         let target = addr.wrapping_add(8).wrapping_add(off as u32);

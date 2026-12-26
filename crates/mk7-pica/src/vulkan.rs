@@ -47,7 +47,7 @@ pub struct VulkanContext {
 impl VulkanContext {
     /// Initialize a headless-capable Vulkan 1.1+ device (prefers discrete GPU such as RTX 3050).
     pub fn new_headless() -> Result<Self> {
-        let entry = unsafe { Entry::load() }.map_err(|e| PicaError::Vulkan(e.to_string()))?;
+        let entry = crate::runtime_deps::load_vulkan_entry()?;
         let app_name = CString::new("mk7recomp").unwrap();
         let engine_name = CString::new("mk7-pica").unwrap();
         let app_info = vk::ApplicationInfo::default()
@@ -57,9 +57,7 @@ impl VulkanContext {
             .engine_version(vk::make_api_version(0, 0, 1, 0))
             .api_version(vk::API_VERSION_1_2);
 
-        let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
-        let instance = unsafe { entry.create_instance(&create_info, None) }
-            .map_err(|e| PicaError::Vulkan(format!("create_instance: {e}")))?;
+        let instance = crate::runtime_deps::create_vulkan_instance(&entry, &app_info)?;
 
         let phys_devices = unsafe { instance.enumerate_physical_devices() }
             .map_err(|e| PicaError::Vulkan(format!("enumerate_physical_devices: {e}")))?;
@@ -99,7 +97,10 @@ impl VulkanContext {
             .queue_family_index(qf_idx)
             .queue_priorities(&priorities);
         let q_infos = [q_info];
-        let dev_info = vk::DeviceCreateInfo::default().queue_create_infos(&q_infos);
+        let dev_exts = crate::runtime_deps::required_device_extensions(&instance, chosen);
+        let dev_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&q_infos)
+            .enabled_extension_names(&dev_exts);
         let device = unsafe { instance.create_device(chosen, &dev_info, None) }
             .map_err(|e| PicaError::Vulkan(format!("create_device: {e}")))?;
 

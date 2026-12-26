@@ -2,6 +2,8 @@ use std::ffi::c_void;
 use std::io;
 use std::ptr;
 
+use crate::os_mem;
+
 pub type DispatchFn = extern "C" fn(*mut CpuState, u32);
 pub type SvcFn = extern "C" fn(*mut CpuState, u32);
 pub type FallbackFn = extern "C" fn(*mut CpuState, u32);
@@ -119,21 +121,9 @@ impl GuestMemory {
     pub const TOTAL_SIZE: usize = 0x1_0000_0000; // 4 GiB
 
     pub fn new() -> io::Result<Self> {
-        let ptr = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                Self::TOTAL_SIZE,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
+        let base = os_mem::reserve_guest_4gb()?;
         Ok(Self {
-            base: ptr as *mut u8,
+            base,
             size: Self::TOTAL_SIZE,
         })
     }
@@ -144,19 +134,7 @@ impl GuestMemory {
 
     /// Enable read+write access on a page-aligned guest address range.
     pub fn map_rw(&self, guest_addr: u32, len: usize) -> io::Result<()> {
-        let start = (guest_addr as usize) & !0xFFF;
-        let end = (guest_addr as usize + len + 0xFFF) & !0xFFF;
-        let rc = unsafe {
-            libc::mprotect(
-                self.base.add(start) as *mut c_void,
-                end - start,
-                libc::PROT_READ | libc::PROT_WRITE,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        unsafe { os_mem::commit_rw(self.base, guest_addr as usize, len) }
     }
 
     /// Write bytes into an already-mapped guest address range.
@@ -197,7 +175,7 @@ impl GuestMemory {
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         unsafe {
-            libc::munmap(self.base as *mut c_void, self.size);
+            os_mem::release_guest(self.base, self.size);
         }
     }
 }

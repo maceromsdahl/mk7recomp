@@ -70,7 +70,7 @@ pub fn yuv420_to_rgb565_ex(
     dst_gap: usize,
     out: &mut [u8],
 ) {
-    let tiled = block_align != 0 && (width % 8 == 0) && (height % 8 == 0);
+    let tiled = block_align != 0 && width.is_multiple_of(8) && height.is_multiple_of(8);
     let tile_row_bytes = (width / 8) * 64 * 2;
     let row_stride = if dst_unit > 0 && dst_gap > 0 {
         dst_unit + dst_gap
@@ -140,34 +140,6 @@ pub fn yuv420_to_rgb565(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn yuv420_to_rgb565_white_and_black() {
-        let mut out = [0u8; 4 * 2];
-        yuv420_to_rgb565(&[235, 235, 16, 16], &[128], &[128], 2, 2, &mut out);
-        let p0 = u16::from_le_bytes([out[0], out[1]]);
-        let p2 = u16::from_le_bytes([out[4], out[5]]);
-        assert_eq!(p0, 0xFFFF);
-        assert_eq!(p2, 0x0000);
-    }
-
-    #[test]
-    fn yuv420_to_rgb565_tiled_with_gap() {
-        // 16x8 image (2 tiles wide) with a 128-byte gap after each 256-byte tile row.
-        let y = vec![235u8; 16 * 8];
-        let u = vec![128u8; 8 * 4];
-        let v = vec![128u8; 8 * 4];
-        let mut out = vec![0xAAu8; 256 + 128];
-        yuv420_to_rgb565_ex(&y, &u, &v, 16, 8, 16, 8, 8, 1, 256, 128, &mut out);
-        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 0xFFFF);
-        assert_eq!(u16::from_le_bytes([out[254], out[255]]), 0xFFFF);
-        assert_eq!(out[256], 0xAA); // gap untouched
-    }
-}
-
 #[inline]
 fn clamp_u8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
@@ -206,5 +178,33 @@ pub fn yuv420_to_rgba8(
                 out[o + 3] = alpha;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yuv420_to_rgb565_white_and_black() {
+        let mut out = [0u8; 4 * 2];
+        yuv420_to_rgb565(&[235, 235, 16, 16], &[128], &[128], 2, 2, &mut out);
+        let p0 = u16::from_le_bytes([out[0], out[1]]);
+        let p2 = u16::from_le_bytes([out[4], out[5]]);
+        assert_eq!(p0, 0xFFFF);
+        assert_eq!(p2, 0x0000);
+    }
+
+    #[test]
+    fn yuv420_to_rgb565_tiled_with_gap() {
+        // 16x8 image (2 tiles wide) with a 128-byte gap after each 256-byte tile row.
+        let y = vec![235u8; 16 * 8];
+        let u = vec![128u8; 8 * 4];
+        let v = vec![128u8; 8 * 4];
+        let mut out = vec![0xAAu8; 256 + 128];
+        yuv420_to_rgb565_ex(&y, &u, &v, 16, 8, 16, 8, 8, 1, 256, 128, &mut out);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 0xFFFF);
+        assert_eq!(u16::from_le_bytes([out[254], out[255]]), 0xFFFF);
+        assert_eq!(out[256], 0xAA); // gap untouched
     }
 }

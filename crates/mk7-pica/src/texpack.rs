@@ -34,17 +34,7 @@ impl TexturePack {
     }
 
     pub fn default_dir() -> PathBuf {
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-            PathBuf::from(xdg).join("mk7recomp").join("textures")
-        } else if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("mk7recomp")
-                .join("textures")
-        } else {
-            PathBuf::from("textures")
-        }
+        crate::paths::textures_dir()
     }
 
     /// Clear cached replacement lookups so edited PNGs in `load/` are picked up live.

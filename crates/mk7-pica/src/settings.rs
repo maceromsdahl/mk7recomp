@@ -335,16 +335,7 @@ pub struct AppSettings {
 
 impl AppSettings {
     pub fn default_path() -> PathBuf {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            PathBuf::from(xdg).join("mk7recomp").join("settings.json")
-        } else if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home)
-                .join(".config")
-                .join("mk7recomp")
-                .join("settings.json")
-        } else {
-            PathBuf::from("settings.json")
-        }
+        crate::paths::settings_path()
     }
 
     pub fn load_or_default(path: &Path) -> Self {

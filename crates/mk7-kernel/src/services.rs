@@ -21,7 +21,9 @@ pub trait GpuBackend {
         self.trigger_cmd_req_queue(list);
     }
     fn display_transfer(&mut self, _mem_base: *mut u8, _src: u32, _dst: u32, _in_dim: u32, _out_dim: u32, _flags: u32) {}
+    #[allow(clippy::too_many_arguments)]
     fn texture_copy(&mut self, _mem_base: *mut u8, _src: u32, _dst: u32, _size: u32, _in_dim: u32, _out_dim: u32, _flags: u32) {}
+    #[allow(clippy::too_many_arguments)]
     fn memory_fill(
         &mut self,
         _start1: u32,
@@ -98,7 +100,11 @@ pub fn service_kind_for_name(name: &str) -> ServiceKind {
 
 /// Dispatch one IPC command sent via `svcSendSyncRequest` (`0x32`).
 /// Returns `(result_code, response_word_count)`.
-pub fn dispatch_ipc(
+///
+/// # Safety
+/// `mem_base` must point to the base of a valid 4 GiB guest virtual address space
+/// where referenced guest IPC buffers and shared-memory pages are mapped.
+pub unsafe fn dispatch_ipc(
     kind: &ServiceKind,
     cmd: &mut CmdBuf,
     mem_base: *mut u8,
@@ -445,10 +451,10 @@ pub fn dispatch_ipc(
                     unsafe {
                         let gsp = mem_base.add(ctx.gsp_shared_mem as usize);
                         // Header: index=0, count=1, error=0, entry[0] @ 0x0C = VBlank (2)
-                        std::ptr::write_unaligned(gsp.add(0x00) as *mut u8, 0);
-                        std::ptr::write_unaligned(gsp.add(0x01) as *mut u8, 1);
-                        std::ptr::write_unaligned(gsp.add(0x02) as *mut u8, 0);
-                        std::ptr::write_unaligned(gsp.add(0x0C) as *mut u8, 2);
+                        std::ptr::write_unaligned(gsp.add(0x00), 0);
+                        std::ptr::write_unaligned(gsp.add(0x01), 1);
+                        std::ptr::write_unaligned(gsp.add(0x02), 0);
+                        std::ptr::write_unaligned(gsp.add(0x0C), 2);
                     }
                 }
                 let shm = ctx.handles.insert(KObject::MemoryBlock {
@@ -667,7 +673,7 @@ pub fn dispatch_ipc(
                     match path_ty {
                         3 => String::from_utf8_lossy(bytes).trim_end_matches('\0').to_string(),
                         4 => {
-                            let u16s: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                            let u16s: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
                             String::from_utf16_lossy(&u16s).trim_end_matches('\0').to_string()
                         }
                         _ => format!("<bin:{path_sz}B>"),
@@ -746,7 +752,7 @@ pub fn dispatch_ipc(
                     match path_ty {
                         3 => String::from_utf8_lossy(bytes).trim_end_matches('\0').to_string(),
                         4 => {
-                            let u16s: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                            let u16s: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
                             String::from_utf16_lossy(&u16s).trim_end_matches('\0').to_string()
                         }
                         _ => String::new(),
@@ -781,7 +787,7 @@ pub fn dispatch_ipc(
                     match path_ty {
                         3 => String::from_utf8_lossy(bytes).trim_end_matches('\0').to_string(),
                         4 => {
-                            let u16s: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                            let u16s: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
                             String::from_utf16_lossy(&u16s).trim_end_matches('\0').to_string()
                         }
                         _ => String::new(),
@@ -805,7 +811,7 @@ pub fn dispatch_ipc(
                     match path_ty {
                         3 => String::from_utf8_lossy(bytes).trim_end_matches('\0').to_string(),
                         4 => {
-                            let u16s: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                            let u16s: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
                             String::from_utf16_lossy(&u16s).trim_end_matches('\0').to_string()
                         }
                         _ => String::new(),
@@ -1080,8 +1086,8 @@ pub fn dispatch_ipc(
                 }
                 // Return 0x60 bytes in normal response too (3DS `FRDU:GetMyMii` returns 24 words).
                 let mut resp = [0u32; 24];
-                for (i, chunk) in mii.chunks_exact(4).enumerate() {
-                    resp[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                for (i, chunk) in mii.as_chunks::<4>().0.iter().enumerate() {
+                    resp[i] = u32::from_le_bytes(*chunk);
                 }
                 cmd.set_response(cid, RESULT_OK, &resp)
             }
