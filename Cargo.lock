@@ -485,7 +485,7 @@ checksum = "e53debba6bda7a793e5f99b8dacf19e626084f525f7829104ba9898f367d85ff"
 
 [[package]]
 name = "mk7-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "mk7-arm11",
@@ -497,11 +497,11 @@ dependencies = [
 
 [[package]]
 name = "mk7-arm11"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "mk7-cia"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "sha2",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "mk7-codegen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "mk7-kernel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "mk7-cia",
@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "mk7-pica"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ash",
  "hex",
