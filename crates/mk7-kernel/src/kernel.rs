@@ -209,26 +209,12 @@ impl Kernel {
                 *signaled = true;
             }
         }
-        // Advance DSP double-buffered frame counter & pulse interrupt events so nw::snd stays alive.
-        self.dsp.semaphore_value = self.dsp.semaphore_value.wrapping_add(1);
-        let dsp_bank = if (self.dsp.semaphore_value & 1) == 0 {
-            DSP_RAM_BASE
-        } else {
-            DSP_RAM_BASE + 0x2_0000
-        };
-        std::ptr::write_unaligned(
-            mem_base.add(dsp_bank as usize) as *mut u16,
-            self.dsp.semaphore_value,
-        );
-        for &ev in &self.dsp.interrupt_events {
-            if let Some(KObject::Event { signaled, .. }) = self.handles.get_mut(ev) {
-                *signaled = true;
-            }
-        }
     }
 
-    /// Mix one 3DS DSP audio frame (`160` stereo PCM16 samples @ `32,728 Hz`) from the current
-    /// double-buffered DSP shared-memory bank into `out_stereo` (len >= 320).
+    /// Advance one 3DS DSP audio frame (`160` stereo PCM16 samples @ `32,728 Hz`, ~`4.89 ms`):
+    /// select the ARM11-written bank (higher `frame_counter` with u16 wraparound), mix into
+    /// `out_stereo`, write `SourceStatus` / `DspStatus` / `FinalMixSamples` to the opposite bank,
+    /// and signal registered DSP interrupt events so `nw::snd` keeps streaming smoothly.
     ///
     /// # Safety
     /// Guest DSP shared memory and audio sample buffers must be mapped RW in `mem_base`.
@@ -241,13 +227,34 @@ impl Kernel {
         if !self.dsp.component_loaded {
             return 0;
         }
-        let (read_bank, write_bank) = if (self.dsp.semaphore_value & 1) == 0 {
-            (DSP_RAM_BASE + 0x2_0000, DSP_RAM_BASE)
+        let bank0 = DSP_RAM_BASE;
+        let bank1 = DSP_RAM_BASE + 0x2_0000;
+        let fc0 = std::ptr::read_unaligned(mem_base.add(bank0 as usize) as *const u16);
+        let fc1 = std::ptr::read_unaligned(mem_base.add(bank1 as usize) as *const u16);
+        let read_idx = if fc0 == 0xFFFF && fc1 != 0xFFFE {
+            1
+        } else if fc1 == 0xFFFF && fc0 != 0xFFFE {
+            0
+        } else if fc0 > fc1 {
+            0
         } else {
-            (DSP_RAM_BASE, DSP_RAM_BASE + 0x2_0000)
+            1
         };
-        self.dsp_mixer
-            .tick_frame(mem_base, read_bank, write_bank, master_gain, out_stereo)
+        let (read_bank, write_bank) = if read_idx == 0 {
+            (bank0, bank1)
+        } else {
+            (bank1, bank0)
+        };
+        let n = self
+            .dsp_mixer
+            .tick_frame(mem_base, read_bank, write_bank, master_gain, out_stereo);
+        // Never overwrite guest `frame_counter` — ARM11 owns it to choose the double-buffer bank.
+        for &ev in &self.dsp.interrupt_events {
+            if let Some(KObject::Event { signaled, .. }) = self.handles.get_mut(ev) {
+                *signaled = true;
+            }
+        }
+        n
     }
 
     pub fn set_gpu_backend(&mut self, backend: Box<dyn GpuBackend>) {

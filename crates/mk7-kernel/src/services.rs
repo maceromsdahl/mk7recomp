@@ -561,11 +561,11 @@ pub unsafe fn dispatch_ipc(
                 // RegisterInterruptEvents(interrupt, channel, desc, event_handle)
                 let ev = cmd.words[4];
                 if ev != 0 {
-                    if !ctx.dsp.interrupt_events.contains(&ev) {
-                        ctx.dsp.interrupt_events.push(ev);
-                    }
                     if let Some(KObject::Event { signaled, .. }) = ctx.handles.get_mut(ev) {
                         *signaled = true;
+                        if !ctx.dsp.interrupt_events.contains(&ev) {
+                            ctx.dsp.interrupt_events.push(ev);
+                        }
                     }
                 }
                 cmd.set_response(cid, RESULT_OK, &[])

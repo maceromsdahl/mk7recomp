@@ -257,6 +257,8 @@ pub struct ControllerSettings {
     pub deadzone: f32,
     /// When `true`, East button (`B` on Xbox) maps to 3DS `A` (physical Nintendo layout).
     pub nintendo_face_layout: bool,
+    /// `None` = Auto (ignore keyboards/mice/headsets), or `Some(device_name)` to pin a specific device.
+    pub selected_device: Option<String>,
 }
 
 impl Default for ControllerSettings {
@@ -265,6 +267,7 @@ impl Default for ControllerSettings {
             enabled: true,
             deadzone: 0.15,
             nintendo_face_layout: false,
+            selected_device: None,
         }
     }
 }

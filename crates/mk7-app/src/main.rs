@@ -1086,85 +1086,114 @@ fn run() -> Result<()> {
             let vb_touch = inp_touch.clone();
             let vb_touch_latch = inp_touch_latch.clone();
 
-            // Pump 60 Hz VBlank interrupts (PDC0=2, PDC1=3), HID shared memory, & HLE DSP audio mixer.
+            // Pump 60 Hz VBlank interrupts (PDC0=2, PDC1=3) & HID shared memory on a monotonic deadline.
             let vblank_shared = shared_ptr as usize;
             let vblank_mem = mem.base() as usize;
+            std::thread::Builder::new()
+                .name("mk7-vblank".into())
+                .spawn(move || {
+                    let period = std::time::Duration::from_nanos(16_666_667);
+                    let mut next_tick = std::time::Instant::now() + period;
+                    loop {
+                        let now = std::time::Instant::now();
+                        if next_tick > now {
+                            std::thread::sleep(next_tick - now);
+                        } else if now - next_tick > period * 4 {
+                            next_tick = now;
+                        }
+                        next_tick += period;
+                        unsafe {
+                            let sh = &*(vblank_shared as *const SharedHost);
+                            if let Ok(mut host) = sh.inner.lock() {
+                                let held = vb_held.load(std::sync::atomic::Ordering::Relaxed);
+                                let latch = vb_latch.swap(0, std::sync::atomic::Ordering::AcqRel);
+                                let cpack = vb_circle.load(std::sync::atomic::Ordering::Relaxed);
+                                let cx = (cpack & 0xFFFF) as u16 as i16;
+                                let cy = (cpack >> 16) as u16 as i16;
+                                let tpack = vb_touch.load(std::sync::atomic::Ordering::Acquire);
+                                let tdown = ((tpack >> 32) & 1) != 0;
+                                let lpack = vb_touch_latch.swap(0, std::sync::atomic::Ordering::AcqRel);
+                                let tlatch = ((lpack >> 32) & 1) != 0;
+                                let (tx, ty) = if tlatch && !tdown {
+                                    ((lpack & 0xFFFF) as u16, ((lpack >> 16) & 0xFFFF) as u16)
+                                } else {
+                                    ((tpack & 0xFFFF) as u16, ((tpack >> 16) & 0xFFFF) as u16)
+                                };
+                                host.kernel.hid.pending_press |= latch;
+                                host.kernel.hid.held = held;
+                                host.kernel.hid.circle_x = cx;
+                                host.kernel.hid.circle_y = cy;
+                                host.kernel.hid.touch_down = tdown;
+                                host.kernel.hid.pending_touch |= tlatch;
+                                host.kernel.hid.touch_x = tx;
+                                host.kernel.hid.touch_y = ty;
+                                let tick = host.kernel.system_tick();
+                                let hid_va = host.kernel.hid_mapped_va;
+                                host.kernel.trigger_vblank(vblank_mem as *mut u8);
+                                host.kernel
+                                    .hid
+                                    .write_to_shared_mem(vblank_mem as *mut u8, hid_va, tick);
+                            }
+                        }
+                    }
+                })?;
+
+            // Dedicated monotonic DSP audio thread at exact 32,728 / 160 = 204.55 Hz (~4.8888 ms/frame).
+            let audio_shared = shared_ptr as usize;
+            let audio_mem = mem.base() as usize;
             let vb_audio_en = audio_enabled_flag.clone();
             let vb_audio_vol = audio_vol_bits.clone();
             let vb_voices = active_voices_atom.clone();
             let vb_audio_ring = audio_ring.clone();
-            std::thread::spawn(move || {
-                let mut audio_frac = 0.0f64;
-                let mut dsp_buf = [0i16; mk7_kernel::dsp::DSP_SAMPLES_PER_FRAME * 2];
-                let mut batch = Vec::<i16>::with_capacity(2048);
-                loop {
-                    std::thread::sleep(std::time::Duration::from_micros(16_667));
-                    batch.clear();
-                    unsafe {
-                        let sh = &*(vblank_shared as *const SharedHost);
-                        if let Ok(mut host) = sh.inner.lock() {
-                            let held = vb_held.load(std::sync::atomic::Ordering::Relaxed);
-                            let latch = vb_latch.swap(0, std::sync::atomic::Ordering::AcqRel);
-                            let cpack = vb_circle.load(std::sync::atomic::Ordering::Relaxed);
-                            let cx = (cpack & 0xFFFF) as u16 as i16;
-                            let cy = (cpack >> 16) as u16 as i16;
-                            let tpack = vb_touch.load(std::sync::atomic::Ordering::Acquire);
-                            let tdown = ((tpack >> 32) & 1) != 0;
-                            let lpack = vb_touch_latch.swap(0, std::sync::atomic::Ordering::AcqRel);
-                            let tlatch = ((lpack >> 32) & 1) != 0;
-                            let (tx, ty) = if tlatch && !tdown {
-                                ((lpack & 0xFFFF) as u16, ((lpack >> 16) & 0xFFFF) as u16)
-                            } else {
-                                ((tpack & 0xFFFF) as u16, ((tpack >> 16) & 0xFFFF) as u16)
-                            };
-                            host.kernel.hid.pending_press |= latch;
-                            host.kernel.hid.held = held;
-                            host.kernel.hid.circle_x = cx;
-                            host.kernel.hid.circle_y = cy;
-                            host.kernel.hid.touch_down = tdown;
-                            host.kernel.hid.pending_touch |= tlatch;
-                            host.kernel.hid.touch_x = tx;
-                            host.kernel.hid.touch_y = ty;
-                            let tick = host.kernel.system_tick();
-                            let hid_va = host.kernel.hid_mapped_va;
-                            host.kernel.trigger_vblank(vblank_mem as *mut u8);
-                            host.kernel
-                                .hid
-                                .write_to_shared_mem(vblank_mem as *mut u8, hid_va, tick);
-                            // Exact 32,728 Hz / 160 samples per frame / 60 Hz ≈ 3.409 DSP frames per VBlank.
-                            audio_frac += (mk7_kernel::dsp::DSP_SAMPLE_RATE as f64 / 60.0)
-                                / (mk7_kernel::dsp::DSP_SAMPLES_PER_FRAME as f64);
-                            let gain = if vb_audio_en.load(std::sync::atomic::Ordering::Relaxed) {
-                                f32::from_bits(vb_audio_vol.load(std::sync::atomic::Ordering::Relaxed))
-                            } else {
-                                0.0
-                            };
-                            while audio_frac >= 1.0 {
-                                audio_frac -= 1.0;
+            std::thread::Builder::new()
+                .name("mk7-audio".into())
+                .spawn(move || {
+                    let frame_ns = (1_000_000_000.0f64
+                        * mk7_kernel::dsp::DSP_SAMPLES_PER_FRAME as f64
+                        / mk7_kernel::dsp::DSP_SAMPLE_RATE as f64)
+                        .round() as u64;
+                    let period = std::time::Duration::from_nanos(frame_ns);
+                    let mut next_tick = std::time::Instant::now() + period;
+                    let mut dsp_buf = [0i16; mk7_kernel::dsp::DSP_SAMPLES_PER_FRAME * 2];
+                    loop {
+                        let now = std::time::Instant::now();
+                        if next_tick > now {
+                            std::thread::sleep(next_tick - now);
+                        } else if now - next_tick > period * 8 {
+                            next_tick = now;
+                        }
+                        next_tick += period;
+                        let gain = if vb_audio_en.load(std::sync::atomic::Ordering::Relaxed) {
+                            f32::from_bits(vb_audio_vol.load(std::sync::atomic::Ordering::Relaxed))
+                        } else {
+                            0.0
+                        };
+                        let produced = unsafe {
+                            let sh = &*(audio_shared as *const SharedHost);
+                            if let Ok(mut host) = sh.inner.lock() {
                                 let n = host.kernel.tick_dsp_audio(
-                                    vblank_mem as *mut u8,
+                                    audio_mem as *mut u8,
                                     gain,
                                     &mut dsp_buf,
                                 );
-                                if n > 0 {
-                                    batch.extend_from_slice(&dsp_buf[..n * 2]);
+                                vb_voices.store(
+                                    host.kernel.dsp_mixer.active_voices,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                n
+                            } else {
+                                0
+                            }
+                        };
+                        if produced > 0 {
+                            if let Ok(mut ring) = vb_audio_ring.lock() {
+                                if ring.len() < 16_384 {
+                                    ring.extend_from_slice(&dsp_buf[..produced * 2]);
                                 }
                             }
-                            vb_voices.store(
-                                host.kernel.dsp_mixer.active_voices,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
                         }
                     }
-                    if !batch.is_empty() {
-                        if let Ok(mut ring) = vb_audio_ring.try_lock() {
-                            if ring.len() < 16_384 {
-                                ring.extend_from_slice(&batch);
-                            }
-                        }
-                    }
-                }
-            });
+                })?;
             let mut cpu = mk7_codegen::CpuState::new(
                 mem.base(),
                 rt_dispatch,
@@ -1267,7 +1296,7 @@ fn run() -> Result<()> {
                     w.perf.active_voices =
                         active_voices_atom.load(std::sync::atomic::Ordering::Relaxed);
                     local_audio.clear();
-                    if let Ok(mut ring) = audio_ring.try_lock() {
+                    if let Ok(mut ring) = audio_ring.lock() {
                         if !ring.is_empty() {
                             std::mem::swap(&mut local_audio, &mut *ring);
                         }

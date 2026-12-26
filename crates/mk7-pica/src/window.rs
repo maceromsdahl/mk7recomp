@@ -14,8 +14,8 @@ use sdl2::sys;
 use sdl2::video::{FullscreenType, Window, WindowContext};
 use sdl2::EventPump;
 
-use crate::audio::SdlAudioOut;
-use crate::imgui_sdl::{ImguiSdlOverlay, PerfSnapshot};
+use crate::audio::{SdlAudioOut, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
+use crate::imgui_sdl::{DetectedController, ImguiSdlOverlay, PerfSnapshot};
 use crate::settings::{clamp_frame_rate_preset, AppSettings, BindAction, ScreenLayout};
 use crate::vulkan::{
     BOTTOM_SCREEN_HEIGHT, BOTTOM_SCREEN_WIDTH, TOP_SCREEN_HEIGHT, TOP_SCREEN_WIDTH,
@@ -306,9 +306,126 @@ pub fn apply_radial_deadzone(raw_x: i16, raw_y: i16, deadzone: f32) -> (i16, i16
     (nx.round().clamp(-156.0, 156.0) as i16, ny.round().clamp(-156.0, 156.0) as i16)
 }
 
+/// Return `true` when an SDL2 joystick/controller name belongs to a non-gamepad HID device
+/// (e.g. analog/Hall-Effect keyboards such as `GMMK 3 HE` or `Wooting`, mice, headsets) that
+/// falsely expose joystick axes pinned at extremes.
+pub fn is_likely_non_gamepad(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "gmmk",
+        "wooting",
+        "keychron",
+        "keyboard",
+        "kbd",
+        "keypad",
+        "mouse",
+        "trackpad",
+        "touchpad",
+        "headset",
+        "consumer control",
+        "system control",
+        "power button",
+        "webcam",
+        "hall effect",
+        " he ",
+        " he(",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// Guards an analog stick axis against devices whose idle value is pinned at `±32768`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StickAxisGuard {
+    pinned_at_open: bool,
+}
+
+impl StickAxisGuard {
+    pub fn from_initial(raw: i16) -> Self {
+        Self {
+            pinned_at_open: raw.unsigned_abs() >= 30_000,
+        }
+    }
+
+    pub fn filter(&mut self, raw: i16) -> i16 {
+        if self.pinned_at_open {
+            if raw.unsigned_abs() < 16_000 {
+                self.pinned_at_open = false;
+            } else {
+                return 0;
+            }
+        }
+        raw
+    }
+}
+
+/// Guards an analog trigger axis across both `0..32767` and `-32768..32767` conventions
+/// and ignores triggers pinned high (`+32767`) on open.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TriggerAxisGuard {
+    baseline: i16,
+    pinned_high: bool,
+}
+
+impl TriggerAxisGuard {
+    pub fn from_initial(raw: i16) -> Self {
+        Self {
+            baseline: raw,
+            pinned_high: raw >= 30_000,
+        }
+    }
+
+    pub fn is_pressed(&mut self, raw: i16) -> bool {
+        if self.pinned_high {
+            if raw < 16_000 {
+                self.pinned_high = false;
+                self.baseline = raw;
+            } else {
+                return false;
+            }
+        }
+        if self.baseline < -20_000 {
+            raw > 0
+        } else {
+            raw > 12_000
+        }
+    }
+}
+
+enum OpenPad {
+    Mapped {
+        gc: sdl2::controller::GameController,
+        lx: StickAxisGuard,
+        ly: StickAxisGuard,
+        tl: TriggerAxisGuard,
+        tr: TriggerAxisGuard,
+    },
+    RawJoy {
+        joy: sdl2::joystick::Joystick,
+        lx: StickAxisGuard,
+        ly: StickAxisGuard,
+    },
+}
+
+impl OpenPad {
+    fn instance_id(&self) -> u32 {
+        match self {
+            OpenPad::Mapped { gc, .. } => gc.instance_id(),
+            OpenPad::RawJoy { joy, .. } => joy.instance_id(),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            OpenPad::Mapped { gc, .. } => gc.name(),
+            OpenPad::RawJoy { joy, .. } => joy.name(),
+        }
+    }
+}
+
 /// Window host displaying the shader preload progress bar before game launch,
 /// presenting the live dual-screen 3DS output (default 2x integer scale: `800x960`),
-/// hosting SDL2 audio output & GameController hot-plugging, and rendering the F1 Dear ImGui overlay.
+/// hosting SDL2 audio output & GameController/USB-joystick hot-plugging, and rendering
+/// the F1 Dear ImGui overlay.
 pub struct DualScreenWindow {
     canvas: Canvas<Window>,
     #[allow(dead_code)]
@@ -317,7 +434,9 @@ pub struct DualScreenWindow {
     bot_screen: InterpScreen,
     events: EventPump,
     gc_sub: Option<sdl2::GameControllerSubsystem>,
-    controllers: Vec<sdl2::controller::GameController>,
+    joy_sub: Option<sdl2::JoystickSubsystem>,
+    pads: Vec<OpenPad>,
+    prev_ctrl_held: u32,
     pub audio: SdlAudioOut,
     scale: u32,
     overlay: ImguiSdlOverlay,
@@ -363,33 +482,23 @@ impl DualScreenWindow {
         }
         let creator = canvas.texture_creator();
         let events = sdl.event_pump().map_err(PicaError::Vulkan)?;
+        let joy_sub = sdl.joystick().ok();
         let gc_sub = sdl.game_controller().ok();
-        let mut controllers = Vec::new();
-        if let Some(ref gc) = gc_sub {
-            if let Ok(n) = gc.num_joysticks() {
-                for i in 0..n {
-                    if gc.is_game_controller(i) {
-                        if let Ok(c) = gc.open(i) {
-                            controllers.push(c);
-                        }
-                    }
-                }
-            }
-        }
         let audio = SdlAudioOut::open(&sdl);
         let overlay = ImguiSdlOverlay::new(&creator);
         let settings_path_str = settings_path.display().to_string();
         let mut perf = PerfSnapshot::default();
         perf.audio_active = audio.is_active();
-        perf.controller_name = controllers.first().map(|c| c.name());
-        Ok(Self {
+        let mut win = Self {
             canvas,
             creator,
             top_screen: InterpScreen::new(),
             bot_screen: InterpScreen::new(),
             events,
             gc_sub,
-            controllers,
+            joy_sub,
+            pads: Vec::new(),
+            prev_ctrl_held: 0,
             audio,
             scale,
             overlay,
@@ -398,7 +507,96 @@ impl DualScreenWindow {
             settings_path_str,
             perf,
             reload_textures_req: false,
-        })
+        };
+        win.refresh_controllers();
+        Ok(win)
+    }
+
+    /// Re-enumerate all attached SDL2 `GameController` and raw USB `Joystick` devices,
+    /// filtering non-gamepad HID devices (e.g., Hall-Effect keyboards) in `Auto` mode.
+    fn refresh_controllers(&mut self) {
+        self.pads.clear();
+        let mut detected = Vec::new();
+        let selected = self.settings.controller.selected_device.as_deref();
+
+        if let Some(ref joy) = self.joy_sub {
+            joy.update();
+            let count = joy.num_joysticks().unwrap_or(0);
+            for i in 0..count {
+                let raw_name = joy.name_for_index(i).unwrap_or_else(|_| format!("USB Device {i}"));
+                let is_mapped = self
+                    .gc_sub
+                    .as_ref()
+                    .map(|gc| gc.is_game_controller(i))
+                    .unwrap_or(false);
+                let filtered = is_likely_non_gamepad(&raw_name);
+                detected.push(DetectedController {
+                    name: raw_name.clone(),
+                    is_mapped,
+                    filtered_non_gamepad: filtered,
+                });
+
+                let should_open = match selected {
+                    Some(want) => raw_name == want,
+                    None => !filtered,
+                };
+                if !should_open {
+                    let already_known = self
+                        .perf
+                        .detected_controllers
+                        .iter()
+                        .any(|d| d.name == raw_name && d.filtered_non_gamepad == filtered);
+                    if filtered && selected.is_none() && !already_known {
+                        eprintln!(
+                            "[input] ignoring non-gamepad device '{raw_name}' (select in F1 > Controller to override)"
+                        );
+                    }
+                    continue;
+                }
+
+                if is_mapped {
+                    if let Some(ref gc_sub) = self.gc_sub {
+                        if let Ok(gc) = gc_sub.open(i) {
+                            let id = gc.instance_id();
+                            if self.pads.iter().any(|p| p.instance_id() == id) {
+                                continue;
+                            }
+                            gc_sub.update();
+                            let pad_name = gc.name();
+                            use sdl2::controller::Axis;
+                            let lx = StickAxisGuard::from_initial(gc.axis(Axis::LeftX));
+                            let ly = StickAxisGuard::from_initial(gc.axis(Axis::LeftY));
+                            let tl = TriggerAxisGuard::from_initial(gc.axis(Axis::TriggerLeft));
+                            let tr = TriggerAxisGuard::from_initial(gc.axis(Axis::TriggerRight));
+                            eprintln!("[input] opened GameController '{pad_name}'");
+                            self.pads.push(OpenPad::Mapped { gc, lx, ly, tl, tr });
+                            continue;
+                        }
+                    }
+                }
+                if let Ok(j) = joy.open(i) {
+                    let id = j.instance_id();
+                    if self.pads.iter().any(|p| p.instance_id() == id) {
+                        continue;
+                    }
+                    joy.update();
+                    let jname = j.name();
+                    let lx = StickAxisGuard::from_initial(j.axis(0).unwrap_or(0));
+                    let ly = StickAxisGuard::from_initial(j.axis(1).unwrap_or(0));
+                    eprintln!(
+                        "[input] opened raw USB Joystick '{jname}' ({} axes, {} buttons, {} hats)",
+                        j.num_axes(),
+                        j.num_buttons(),
+                        j.num_hats()
+                    );
+                    self.pads.push(OpenPad::RawJoy { joy: j, lx, ly });
+                }
+            }
+        }
+
+        self.perf.detected_controllers = detected;
+        self.perf.controller_name = self.pads.first().map(OpenPad::name);
+        self.prev_ctrl_held = 0;
     }
 
     pub fn set_current_fps(&mut self, fps: f32) {
@@ -522,6 +720,10 @@ impl DualScreenWindow {
             self.bot_screen.draw(renderer, br, interpolate, now);
         }
 
+        let prev_selected_ctrl = self.settings.controller.selected_device.clone();
+        self.perf.audio_queued_ms = self.audio.queued_bytes()
+            * 1000
+            / ((AUDIO_SAMPLE_RATE as u32) * (AUDIO_CHANNELS as u32) * 2).max(1);
         let changes = self.overlay.render(
             &mut self.canvas,
             &mut self.settings,
@@ -529,6 +731,10 @@ impl DualScreenWindow {
             &self.settings_path_str,
         );
         self.canvas.present();
+
+        if self.settings.controller.selected_device != prev_selected_ctrl {
+            self.refresh_controllers();
+        }
 
         if changes.reload_textures {
             self.reload_textures_req = true;
@@ -574,20 +780,11 @@ impl DualScreenWindow {
 
         for ev in &pending_events {
             match *ev {
-                sdl2::event::Event::ControllerDeviceAdded { which, .. } => {
-                    if let Some(ref gc) = self.gc_sub {
-                        if gc.is_game_controller(which) {
-                            if let Ok(c) = gc.open(which) {
-                                self.controllers.push(c);
-                                self.perf.controller_name = self.controllers.first().map(|c| c.name());
-                            }
-                        }
-                    }
-                    continue;
-                }
-                sdl2::event::Event::ControllerDeviceRemoved { which, .. } => {
-                    self.controllers.retain(|c| c.instance_id() != which);
-                    self.perf.controller_name = self.controllers.first().map(|c| c.name());
+                sdl2::event::Event::ControllerDeviceAdded { .. }
+                | sdl2::event::Event::ControllerDeviceRemoved { .. }
+                | sdl2::event::Event::JoyDeviceAdded { .. }
+                | sdl2::event::Event::JoyDeviceRemoved { .. } => {
+                    self.refresh_controllers();
                     continue;
                 }
                 _ => {}
@@ -694,56 +891,124 @@ impl DualScreenWindow {
             }
         }
 
-        // Merge GameController input (hot-plugged, radial deadzone, optional Nintendo face layout).
+        // Merge GameController / raw USB Joystick input with non-gamepad filtering,
+        // pinned-axis guards, radial deadzone, and button edge-latching.
+        let mut ctrl_held = 0u32;
+        let mut ctrl_stick = (0i16, 0i16);
         if self.settings.controller.enabled {
-            use sdl2::controller::{Axis, Button};
             let nintendo = self.settings.controller.nintendo_face_layout;
             let dz = self.settings.controller.deadzone;
-            for c in &self.controllers {
-                let btn = |b: Button| c.button(b);
-                if btn(Button::A) {
-                    held |= if nintendo { BindAction::B } else { BindAction::A }.button_bit();
-                }
-                if btn(Button::B) {
-                    held |= if nintendo { BindAction::A } else { BindAction::B }.button_bit();
-                }
-                if btn(Button::X) {
-                    held |= if nintendo { BindAction::Y } else { BindAction::X }.button_bit();
-                }
-                if btn(Button::Y) {
-                    held |= if nintendo { BindAction::X } else { BindAction::Y }.button_bit();
-                }
-                if btn(Button::LeftShoulder) || c.axis(Axis::TriggerLeft) > 12_000 {
-                    held |= BindAction::L.button_bit();
-                }
-                if btn(Button::RightShoulder) || c.axis(Axis::TriggerRight) > 12_000 {
-                    held |= BindAction::R.button_bit();
-                }
-                if btn(Button::Start) {
-                    held |= BindAction::Start.button_bit();
-                }
-                if btn(Button::Back) {
-                    held |= BindAction::Select.button_bit();
-                }
-                if btn(Button::DPadUp) {
-                    held |= BindAction::DpadUp.button_bit();
-                }
-                if btn(Button::DPadDown) {
-                    held |= BindAction::DpadDown.button_bit();
-                }
-                if btn(Button::DPadLeft) {
-                    held |= BindAction::DpadLeft.button_bit();
-                }
-                if btn(Button::DPadRight) {
-                    held |= BindAction::DpadRight.button_bit();
-                }
-                let (cx, cy) = apply_radial_deadzone(c.axis(Axis::LeftX), c.axis(Axis::LeftY), dz);
-                if cx != 0 || cy != 0 {
-                    circle_x = cx;
-                    circle_y = cy;
+            for pad in &mut self.pads {
+                match pad {
+                    OpenPad::Mapped { gc, lx, ly, tl, tr } => {
+                        use sdl2::controller::{Axis, Button};
+                        let btn = |b: Button| gc.button(b);
+                        if btn(Button::A) {
+                            ctrl_held |= if nintendo { BindAction::B } else { BindAction::A }.button_bit();
+                        }
+                        if btn(Button::B) {
+                            ctrl_held |= if nintendo { BindAction::A } else { BindAction::B }.button_bit();
+                        }
+                        if btn(Button::X) {
+                            ctrl_held |= if nintendo { BindAction::Y } else { BindAction::X }.button_bit();
+                        }
+                        if btn(Button::Y) {
+                            ctrl_held |= if nintendo { BindAction::X } else { BindAction::Y }.button_bit();
+                        }
+                        if btn(Button::LeftShoulder) || tl.is_pressed(gc.axis(Axis::TriggerLeft)) {
+                            ctrl_held |= BindAction::L.button_bit();
+                        }
+                        if btn(Button::RightShoulder) || tr.is_pressed(gc.axis(Axis::TriggerRight)) {
+                            ctrl_held |= BindAction::R.button_bit();
+                        }
+                        if btn(Button::Start) {
+                            ctrl_held |= BindAction::Start.button_bit();
+                        }
+                        if btn(Button::Back) {
+                            ctrl_held |= BindAction::Select.button_bit();
+                        }
+                        if btn(Button::DPadUp) {
+                            ctrl_held |= BindAction::DpadUp.button_bit();
+                        }
+                        if btn(Button::DPadDown) {
+                            ctrl_held |= BindAction::DpadDown.button_bit();
+                        }
+                        if btn(Button::DPadLeft) {
+                            ctrl_held |= BindAction::DpadLeft.button_bit();
+                        }
+                        if btn(Button::DPadRight) {
+                            ctrl_held |= BindAction::DpadRight.button_bit();
+                        }
+                        let rx = lx.filter(gc.axis(Axis::LeftX));
+                        let ry = ly.filter(gc.axis(Axis::LeftY));
+                        let (cx, cy) = apply_radial_deadzone(rx, ry, dz);
+                        if cx != 0 || cy != 0 {
+                            ctrl_stick = (cx, cy);
+                            circle_x = cx;
+                            circle_y = cy;
+                        }
+                    }
+                    OpenPad::RawJoy { joy, lx, ly } => {
+                        let btn = |idx: u32| joy.button(idx).unwrap_or(false);
+                        // Generic USB HID / DirectInput gamepad button numbering.
+                        if btn(0) {
+                            ctrl_held |= if nintendo { BindAction::B } else { BindAction::A }.button_bit();
+                        }
+                        if btn(1) {
+                            ctrl_held |= if nintendo { BindAction::A } else { BindAction::B }.button_bit();
+                        }
+                        if btn(2) {
+                            ctrl_held |= if nintendo { BindAction::Y } else { BindAction::X }.button_bit();
+                        }
+                        if btn(3) {
+                            ctrl_held |= if nintendo { BindAction::X } else { BindAction::Y }.button_bit();
+                        }
+                        if btn(4) || btn(6) {
+                            ctrl_held |= BindAction::L.button_bit();
+                        }
+                        if btn(5) || btn(7) {
+                            ctrl_held |= BindAction::R.button_bit();
+                        }
+                        if btn(8) {
+                            ctrl_held |= BindAction::Select.button_bit();
+                        }
+                        if btn(9) {
+                            ctrl_held |= BindAction::Start.button_bit();
+                        }
+                        if let Ok(hat) = joy.hat(0) {
+                            use sdl2::joystick::HatState;
+                            if matches!(hat, HatState::Up | HatState::LeftUp | HatState::RightUp) {
+                                ctrl_held |= BindAction::DpadUp.button_bit();
+                            }
+                            if matches!(hat, HatState::Down | HatState::LeftDown | HatState::RightDown) {
+                                ctrl_held |= BindAction::DpadDown.button_bit();
+                            }
+                            if matches!(hat, HatState::Left | HatState::LeftUp | HatState::LeftDown) {
+                                ctrl_held |= BindAction::DpadLeft.button_bit();
+                            }
+                            if matches!(hat, HatState::Right | HatState::RightUp | HatState::RightDown) {
+                                ctrl_held |= BindAction::DpadRight.button_bit();
+                            }
+                        }
+                        let rx = lx.filter(joy.axis(0).unwrap_or(0));
+                        let ry = ly.filter(joy.axis(1).unwrap_or(0));
+                        let (cx, cy) = apply_radial_deadzone(rx, ry, dz);
+                        if cx != 0 || cy != 0 {
+                            ctrl_stick = (cx, cy);
+                            circle_x = cx;
+                            circle_y = cy;
+                        }
+                    }
                 }
             }
         }
+        pressed_latch |= ctrl_held & !self.prev_ctrl_held;
+        self.prev_ctrl_held = ctrl_held;
+        held |= ctrl_held;
+        self.perf.ctrl_stick_xy = ctrl_stick;
+        self.perf.ctrl_held_mask = ctrl_held;
+        circle_x = circle_x.clamp(-156, 156);
+        circle_y = circle_y.clamp(-156, 156);
 
         let mouse = self.events.mouse_state();
         let mx = mouse.x();
@@ -821,5 +1086,35 @@ mod tests {
         assert_eq!((x, y), (156, 0));
         let (ux, uy) = apply_radial_deadzone(0, -32767, 0.15);
         assert_eq!((ux, uy), (0, 156));
+    }
+
+    #[test]
+    fn non_gamepad_filter_catches_hall_effect_keyboards() {
+        assert!(is_likely_non_gamepad("GMMK 3 HE (65%)"));
+        assert!(is_likely_non_gamepad("Wooting 60HE Keyboard"));
+        assert!(is_likely_non_gamepad("Logitech G Pro Mouse"));
+        assert!(!is_likely_non_gamepad("Xbox Series X Controller"));
+        assert!(!is_likely_non_gamepad("Generic USB Joystick"));
+        assert!(!is_likely_non_gamepad("Sony DualSense Wireless Controller"));
+        assert!(!is_likely_non_gamepad("8BitDo Pro 2"));
+    }
+
+    #[test]
+    fn stick_and_trigger_guards_ignore_pinned_axes() {
+        let mut sg = StickAxisGuard::from_initial(-32768);
+        assert_eq!(sg.filter(-32768), 0);
+        assert_eq!(sg.filter(32767), 0);
+        assert_eq!(sg.filter(1000), 1000);
+        assert_eq!(sg.filter(25000), 25000);
+
+        let mut tg_pinned = TriggerAxisGuard::from_initial(32767);
+        assert!(!tg_pinned.is_pressed(32767));
+        assert!(!tg_pinned.is_pressed(0));
+        assert!(tg_pinned.is_pressed(20000));
+
+        let mut tg_full = TriggerAxisGuard::from_initial(-32768);
+        assert!(!tg_full.is_pressed(-32768));
+        assert!(!tg_full.is_pressed(-10000));
+        assert!(tg_full.is_pressed(10000));
     }
 }

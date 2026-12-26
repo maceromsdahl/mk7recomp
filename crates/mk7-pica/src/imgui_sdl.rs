@@ -19,6 +19,14 @@ use crate::settings::{
     ScreenLayout, FRAME_RATE_PRESETS,
 };
 
+/// Summary of a detected SDL2 joystick / game controller device.
+#[derive(Debug, Clone)]
+pub struct DetectedController {
+    pub name: String,
+    pub is_mapped: bool,
+    pub filtered_non_gamepad: bool,
+}
+
 /// Live telemetry shown in the optional Performance Stats overlay and F1 Tools/Audio/Controller tabs.
 #[derive(Debug, Clone)]
 pub struct PerfSnapshot {
@@ -29,10 +37,14 @@ pub struct PerfSnapshot {
     pub draws: u64,
     pub active_voices: usize,
     pub audio_active: bool,
+    pub audio_queued_ms: u32,
     pub cached_textures: usize,
     pub tex_dumped: usize,
     pub tex_replaced: usize,
     pub controller_name: Option<String>,
+    pub detected_controllers: Vec<DetectedController>,
+    pub ctrl_stick_xy: (i16, i16),
+    pub ctrl_held_mask: u32,
 }
 
 impl Default for PerfSnapshot {
@@ -45,10 +57,14 @@ impl Default for PerfSnapshot {
             draws: 0,
             active_voices: 0,
             audio_active: false,
+            audio_queued_ms: 0,
             cached_textures: 0,
             tex_dumped: 0,
             tex_replaced: 0,
             controller_name: None,
+            detected_controllers: Vec::new(),
+            ctrl_stick_xy: (0, 0),
+            ctrl_held_mask: 0,
         }
     }
 }
@@ -433,7 +449,10 @@ impl ImguiSdlOverlay {
                                     "Unavailable / Silent"
                                 }
                             ));
-                            ui.text_disabled(format!("Active DSP voices: {} / 24", perf.active_voices));
+                            ui.text_disabled(format!(
+                                "Active DSP voices: {} / 24  |  Buffer: {} ms",
+                                perf.active_voices, perf.audio_queued_ms
+                            ));
                             ui.separator();
                             if ui.checkbox("Enable Audio", &mut a.enabled) {
                                 changes.settings_dirty = true;
@@ -448,9 +467,30 @@ impl ImguiSdlOverlay {
                         if let Some(_t) = ui.tab_item("Controller") {
                             let c = &mut settings.controller;
                             ui.text(format!(
-                                "Connected: {}",
-                                perf.controller_name.as_deref().unwrap_or("None detected")
+                                "Active: {}",
+                                perf.controller_name.as_deref().unwrap_or("None (keyboard active)")
                             ));
+                            let mut labels: Vec<String> = vec!["Auto (ignore keyboards/mice)".into()];
+                            let mut values: Vec<Option<String>> = vec![None];
+                            for d in &perf.detected_controllers {
+                                let tag = if d.filtered_non_gamepad {
+                                    " [filtered: keyboard/mouse]"
+                                } else if d.is_mapped {
+                                    " [gamepad]"
+                                } else {
+                                    " [USB joystick]"
+                                };
+                                labels.push(format!("{}{}", d.name, tag));
+                                values.push(Some(d.name.clone()));
+                            }
+                            let mut cur_idx = values
+                                .iter()
+                                .position(|v| v == &c.selected_device)
+                                .unwrap_or(0);
+                            if ui.combo("Device", &mut cur_idx, &labels, |s| s.as_str().into()) {
+                                c.selected_device = values[cur_idx].clone();
+                                changes.settings_dirty = true;
+                            }
                             ui.separator();
                             if ui.checkbox("Enable Game Controller", &mut c.enabled) {
                                 changes.settings_dirty = true;
@@ -463,7 +503,11 @@ impl ImguiSdlOverlay {
                             if ui.checkbox("Nintendo Face Layout (East = A, South = B)", &mut c.nintendo_face_layout) {
                                 changes.settings_dirty = true;
                             }
-                            ui.text_disabled("Triggers / Bumpers map to L & R; D-Pad & Left Stick steer.");
+                            ui.text_disabled(format!(
+                                "Live stick: ({}, {})  |  Buttons: 0x{:08x}",
+                                perf.ctrl_stick_xy.0, perf.ctrl_stick_xy.1, perf.ctrl_held_mask
+                            ));
+                            ui.text_disabled("Supports mapped GameControllers & raw USB joysticks.");
                         }
 
                         if let Some(_t) = ui.tab_item("Tools") {
